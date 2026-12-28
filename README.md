@@ -6,26 +6,149 @@ Compagnon Windows **portable (zéro installation)** pour router **uniquement Bra
 
 ---
 
-## Utilisation (pour toi et tes amis)
+## 1. Installation rapide (version portable — pour toi et tes amis)
 
-1. Place ton fichier **`.conf` WireGuard privé** (ex. `us-east.conf`) dans le même dossier que `BrawlUSCompanion.exe`.
-2. Lance **`BrawlUSCompanion.exe`** *(demande les droits Administrateur une seule fois au lancement pour la carte réseau virtuelle Wintun)*.
-3. Les **3 dossiers** sont auto-détectés :
-   - Dossier d'installation contenant `Brawl Online.exe`
-   - `%APPDATA%\Brawl Online\netplay` (le vrai `Dolphin.exe` utilisé en game)
-   - Dossier **Brawlback** (`Brawlback Client.exe` + `Dolphin\brawlback-dolphin-nogui.exe` + `Dolphin\Dolphin.exe`)
-4. C'est tout !
-   - Avec **« Auto (Brawl Online / Brawlback) »** coché, le tunnel **s'active tout seul** dès qu'un des clients tourne et **se coupe tout seul** quand tu les fermes.
-   - Fermer la fenêtre (`×`) réduit l'outil dans la zone de notification (à côté de l'horloge).
-   - Le tableau de bord affiche en direct : **Ping VPS**, **Tunnel** (nombre de connexions actives), **Conso Session** (`Mo / Go`) et **région de l'adversaire UDP** (`US · Ohio`, `CA · Ontario`, etc.).
+Aucune installation de WireSock ni du client WireGuard officiel n'est nécessaire.
 
-> **Important** : ne partage **jamais** ton fichier `.conf` — chaque joueur doit avoir son propre `.conf` unique.
+### Prérequis
+- Windows 10 / 11 (64 bits)
+- Un fichier **`.conf` WireGuard personnel et unique** (ne jamais partager le même `.conf` entre deux PC connectés en même temps)
+- **Désactiver/fermer WireSock ou tout autre VPN** avant d'utiliser le compagnon (pour éviter deux cartes virtuelles simultanées)
+
+### Étapes
+1. Dézippe le dossier portable **`BrawlUSCompanion`** où tu veux sur ton PC (ex. `C:\BrawlUSCompanion\`).
+2. Place ton fichier **`.conf` WireGuard privé** (ex. `us-east.conf`) dans ce même dossier (ou sélectionne-le plus tard via le bouton **`…`**).
+3. Lance **`BrawlUSCompanion.exe`**.
+   - Windows affiche **une seule fois** la demande de droits **Administrateur** (requis pour créer la carte virtuelle Wintun et router par processus).
+4. Vérifie que les **3 dossiers** sont bien détectés automatiquement :
+   - Dossier d'installation contenant **`Brawl Online.exe`**
+   - **`%APPDATA%\Brawl Online\netplay`** (contient `emissary-recomp\program\WiiCompiled.exe` et `Dolphin.exe`)
+   - Dossier **Brawlback** (si installé : `Brawlback Client.exe` + `Dolphin\brawlback-dolphin-nogui.exe` + `Dolphin\Dolphin.exe`)
+   *(Si un dossier est vide, clique sur **`Auto-détecter dossiers`** ou sélectionne-le avec **`…`**.)*
+5. Laisse **« Auto (Brawl Online / Brawlback) »** coché :
+   - Le tunnel s'active **tout seul** dès que tu ouvres Brawl Online ou Brawlback.
+   - Il se coupe **tout seul** quand tu les fermes.
+   - Fermer la fenêtre (`×`) réduit simplement l'icône près de l'horloge.
+   - Si Brawl Online était **déjà ouvert** avant l'activation du tunnel, ferme-le et relance-le une fois pour que toutes ses connexions passent par le tunnel.
+
+### Dépannage rapide
+| Symptôme | Solution |
+|---|---|
+| `Can't reach the server` dans Dolphin | Réactive la couche TCP/IPv6 sur ta carte réseau (PowerShell **Admin**) : `Enable-NetAdapterBinding -Name "Ethernet" -ComponentID ms_tcpip6` *(remplace `"Ethernet"` par `"Wi-Fi"` si besoin)*, puis relance le compagnon. |
+| Chat absent dans Brawl Online | Ferme complètement Brawl Online puis relance-le pendant que le compagnon est sur **`● US EAST ACTIF`**. |
+| `TUNNEL : 0` alors que BO tourne | Même chose : ferme et relance Brawl Online une fois. |
+| `Amis en ligne : service VPS non installé` | Optionnel — voir la section **3** ci-dessous. |
+
+> **Important** : ne partage **jamais** ton fichier `.conf` (il contient ta clé privée WireGuard).
 
 ---
 
-## Compiler le dossier portable
+## 2. Installation depuis les sources & compilation (dev)
 
 ```powershell
-& "E:\Projets\P+Replay-Manager\.venv\Scripts\python.exe" build_exe.py
+# 1. Créer un venv Python 3.12+ et installer les dépendances
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install PySide6 pyinstaller
+
+# 2. Télécharger sing-box Windows amd64 (v1.14+)
+#    https://github.com/SagerNet/sing-box/releases/latest
+#    Extraire sing-box.exe (et libcronet.dll) dans .\bin\
+
+# 3. Vérifier la syntaxe, symtable, détection et config sing-box réelle
+.\.venv\Scripts\python.exe smoke_check.py
+
+# 4. Compiler le dossier portable dist\BrawlUSCompanion\
+.\.venv\Scripts\python.exe build_exe.py
 ```
-Génère `dist\BrawlUSCompanion\` (prêt à zipper et envoyer à tes amis, **sans** inclure ton `.conf` privé).
+
+Le dossier **`dist\BrawlUSCompanion\`** est prêt à zipper et partager (vérifie qu'aucun `.conf` ni `companion_config.json` ne s'y trouve avant envoi).
+
+---
+
+## 3. Service optionnel « Amis en ligne » sur le VPS WireGuard
+
+Pour afficher la ligne **`Amis en ligne (X/Y) : ● iPunch  ● kazeol  ○ ...`** directement dans le compagnon, installe ce petit serveur HTTP **strictement interne au VPN (`10.8.0.1:8787`, inaccessible depuis Internet)** sur ton VPS Linux WireGuard :
+
+```bash
+cat > /usr/local/bin/wg-status.py <<'EOF'
+#!/usr/bin/env python3
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json, subprocess, time
+
+def get_peer_names():
+    names = {}
+    cur_comment = ""
+    with open("/etc/wireguard/wg0.conf", "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            s = line.strip()
+            if s.startswith("[Peer]"):
+                cur_comment = ""
+            elif s.startswith("#"):
+                cur_comment = s.lstrip("#").strip()
+            elif s.lower().startswith("publickey"):
+                pk = s.split("=", 1)[1].strip()
+                names[pk] = cur_comment or "iPunch"
+    return names
+
+def read_peers():
+    names = get_peer_names()
+    now = time.time()
+    out = subprocess.check_output(["wg", "show", "wg0", "dump"], text=True)
+    peers = []
+    for line in out.splitlines()[1:]:
+        parts = line.split("\t")
+        if len(parts) < 8:
+            continue
+        pk, _, _, allowed, hs, rx, tx, _ = parts[:8]
+        hs_i = int(hs or 0)
+        age = int(now - hs_i) if hs_i > 0 else None
+        ip = allowed.split("/", 1)[0]
+        label = names.get(pk) or ip
+        peers.append({
+            "name": label,
+            "ip": ip,
+            "online": bool(age is not None and age <= 180),
+            "last_seen_sec": age,
+            "rx_mb": round(int(rx or 0) / (1024 * 1024), 1),
+            "tx_mb": round(int(tx or 0) / (1024 * 1024), 1),
+        })
+    return {"peers": peers, "online": sum(1 for p in peers if p["online"]), "total": len(peers)}
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): return
+    def do_GET(self):
+        if self.path != "/peers":
+            self.send_response(404); self.end_headers(); return
+        body = json.dumps(read_peers()).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+HTTPServer(("10.8.0.1", 8787), H).serve_forever()
+EOF
+
+chmod +x /usr/local/bin/wg-status.py
+
+cat > /etc/systemd/system/wg-status.service <<'EOF'
+[Unit]
+Description=WireGuard internal peer status (10.8.0.1:8787)
+After=wg-quick@wg0.service
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/bin/wg-status.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+  ufw allow in on wg0 to 10.8.0.1 port 8787 proto tcp
+fi
+
+systemctl daemon-reload
+systemctl enable --now wg-status.service
+```
