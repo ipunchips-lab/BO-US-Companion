@@ -1,0 +1,640 @@
+"""Brawl Online US Companion — Portable PySide6 tray app (sing-box + Wintun)."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core import (
+    APP_NAME,
+    TunnelController,
+    detect_brawl_online_paths,
+    detect_brawlback_dir,
+    is_admin,
+    is_brawl_online_running,
+    load_settings,
+    ping_host_ms,
+    relaunch_as_admin,
+    save_settings,
+)
+
+STYLE = """
+QWidget#Root {
+    background-color: #0b1017;
+    color: #eef3f7;
+    font-family: "Segoe UI", sans-serif;
+}
+QFrame#HeaderCard, QFrame#PanelCard {
+    background-color: #10161f;
+    border: 1px solid #202b3a;
+    border-radius: 12px;
+}
+QFrame#KpiBox {
+    background-color: #141b25;
+    border: 1px solid #202b3a;
+    border-radius: 9px;
+}
+QLabel#BadgePPlus {
+    background-color: #ccf782;
+    color: #101912;
+    font-size: 10px;
+    font-weight: 900;
+    padding: 2px 6px;
+    border-radius: 4px;
+}
+QLabel#TitleLbl {
+    font-size: 15px;
+    font-weight: 800;
+    color: #f4f8fb;
+}
+QLabel#StatusLbl {
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.6px;
+    color: #889bb0;
+}
+QLabel#KpiKey {
+    font-size: 9.5px;
+    font-weight: 800;
+    color: #889bb0;
+    letter-spacing: 0.6px;
+}
+QLabel#KpiVal {
+    font-size: 15px;
+    font-weight: 800;
+    color: #f4f8fb;
+}
+QLabel#FieldLbl {
+    font-size: 10.5px;
+    font-weight: 700;
+    color: #889bb0;
+}
+QLabel#HintLbl {
+    font-size: 10.5px;
+    color: #6f8299;
+}
+QLineEdit {
+    background-color: #0a101d;
+    border: 1px solid #202b3a;
+    border-radius: 7px;
+    color: #d6e4d2;
+    padding: 4px 8px;
+    min-height: 22px;
+    font-size: 11.5px;
+}
+QPushButton {
+    background-color: #182640;
+    color: #eef3f7;
+    border: 1px solid #2b4166;
+    border-radius: 8px;
+    padding: 7px 12px;
+    font-size: 12px;
+    font-weight: 700;
+}
+QPushButton:hover {
+    background-color: #213457;
+}
+QPushButton#ToggleOn {
+    background-color: #ccf782;
+    color: #101912;
+    border-color: #ccf782;
+    font-weight: 800;
+    font-size: 13px;
+    padding: 10px 14px;
+}
+QPushButton#ToggleOn:hover {
+    background-color: #dcff9e;
+}
+QPushButton#ToggleOff {
+    background-color: #3b1924;
+    color: #ff9aa7;
+    border-color: #793147;
+    font-weight: 800;
+    font-size: 13px;
+    padding: 10px 14px;
+}
+QPushButton#ToggleOff:hover {
+    background-color: #4c2130;
+}
+QPushButton#SmallBtn {
+    padding: 5px 9px;
+    font-size: 11px;
+}
+QCheckBox {
+    color: #d6e4d2;
+    font-size: 11.5px;
+    font-weight: 600;
+    spacing: 7px;
+}
+"""
+
+
+def _make_tray_icon(color_hex: str) -> QIcon:
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setBrush(QColor("#10161f"))
+    p.setPen(QColor(color_hex))
+    p.drawRoundedRect(4, 4, 56, 56, 16, 16)
+    p.setBrush(QColor(color_hex))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.drawEllipse(18, 18, 28, 28)
+    p.end()
+    return QIcon(pm)
+
+
+def _fmt_bytes(b: int) -> str:
+    if b < 1024 * 1024:
+        return f"{b / 1024:.0f} Ko"
+    if b < 1024 * 1024 * 1024:
+        return f"{b / (1024 * 1024):.1f} Mo"
+    return f"{b / (1024 * 1024 * 1024):.2f} Go"
+
+
+class CompanionWindow(QWidget):
+    stats_ready = Signal(dict)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setObjectName("Root")
+        self.setWindowTitle(APP_NAME)
+        self.setFixedSize(460, 588)
+
+        self.settings = load_settings()
+        self.ctrl = TunnelController()
+        self._quitting = False
+        self._last_bo_running = False
+        self._busy = False
+        self._admin_prompted = False
+        self._manual_override: bool | None = None
+        self._last_ping_at = 0.0
+        self._last_ping_ms: int | None = None
+        self._last_peers_at = 0.0
+        self._last_peers: list[dict] = []
+        self._poll_active = False
+
+        self.icon_idle = _make_tray_icon("#889bb0")
+        self.icon_on = _make_tray_icon("#ccf782")
+        self.icon_err = _make_tray_icon("#ff7a8a")
+
+        self.setWindowIcon(self.icon_idle)
+        self.setStyleSheet(STYLE)
+        self._build_ui()
+        self._build_tray()
+        self._load_fields()
+        self.stats_ready.connect(self._apply_poll_stats)
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(2000)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start()
+        self._update_status_ui()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 14, 14, 14)
+        root.setSpacing(10)
+
+        # Header card
+        hdr = QFrame()
+        hdr.setObjectName("HeaderCard")
+        hl = QVBoxLayout(hdr)
+        hl.setContentsMargins(14, 12, 14, 12)
+        hl.setSpacing(8)
+
+        top = QHBoxLayout()
+        badge = QLabel("BO")
+        badge.setObjectName("BadgePPlus")
+        top.addWidget(badge)
+        title = QLabel("US East Companion")
+        title.setObjectName("TitleLbl")
+        top.addWidget(title)
+        top.addStretch(1)
+        self.status_lbl = QLabel("● ARRÊTÉ")
+        self.status_lbl.setObjectName("StatusLbl")
+        top.addWidget(self.status_lbl)
+        hl.addLayout(top)
+
+        kpis = QHBoxLayout()
+        kpis.setSpacing(6)
+        self.kpi_ping = self._make_kpi(kpis, "PING VPS", "—")
+        self.kpi_conns = self._make_kpi(kpis, "TUNNEL", "0")
+        self.kpi_data = self._make_kpi(kpis, "SESSION", "0 Ko")
+        self.kpi_opp = self._make_kpi(kpis, "ADVERSAIRE", "—")
+        hl.addLayout(kpis)
+
+        self.peers_lbl = QLabel("Amis connectés : —")
+        self.peers_lbl.setObjectName("HintLbl")
+        self.peers_lbl.setWordWrap(True)
+        hl.addWidget(self.peers_lbl)
+
+        self.toggle_btn = QPushButton("Activer le tunnel US East")
+        self.toggle_btn.setObjectName("ToggleOn")
+        self.toggle_btn.clicked.connect(self._on_toggle_clicked)
+        hl.addWidget(self.toggle_btn)
+
+        actions = QHBoxLayout()
+        self.auto_chk = QCheckBox("Auto (Brawl Online / Brawlback)")
+        self.auto_chk.setChecked(bool(self.settings.get("auto_tunnel", True)))
+        self.auto_chk.toggled.connect(self._on_auto_toggled)
+        actions.addWidget(self.auto_chk)
+        actions.addStretch(1)
+        launch_btn = QPushButton("Lancer BO")
+        launch_btn.setObjectName("SmallBtn")
+        launch_btn.clicked.connect(self._launch_brawl_online)
+        actions.addWidget(launch_btn)
+        hl.addLayout(actions)
+        root.addWidget(hdr)
+
+        # Config card
+        cfg = QFrame()
+        cfg.setObjectName("PanelCard")
+        cl = QVBoxLayout(cfg)
+        cl.setContentsMargins(14, 12, 14, 12)
+        cl.setSpacing(7)
+
+        self.conf_edit = self._make_path_row(cl, "Profil WireGuard (.conf)", self._pick_conf)
+        self.install_edit = self._make_path_row(cl, "Dossier Brawl Online (Brawl Online.exe)", self._pick_install_dir)
+        self.netplay_edit = self._make_path_row(cl, "Dossier Netplay BO (AppData\\Roaming\\...\\netplay)", self._pick_netplay_dir)
+        self.brawlback_edit = self._make_path_row(cl, "Dossier Brawlback (Brawlback Client.exe + Dolphin)", self._pick_brawlback_dir)
+
+        row_b = QHBoxLayout()
+        auto_det_btn = QPushButton("Auto-détecter dossiers")
+        auto_det_btn.setObjectName("SmallBtn")
+        auto_det_btn.clicked.connect(self._redetect_paths)
+        row_b.addWidget(auto_det_btn)
+        row_b.addStretch(1)
+        admin_txt = "Admin OK" if is_admin() else "⚠ Non admin"
+        self.admin_lbl = QLabel(admin_txt)
+        self.admin_lbl.setObjectName("HintLbl")
+        self.admin_lbl.setStyleSheet(f"color: {'#5ce6a0' if is_admin() else '#f7d57e'}; font-weight: 700; font-size: 10.5px;")
+        row_b.addWidget(self.admin_lbl)
+        cl.addLayout(row_b)
+        root.addWidget(cfg)
+
+        self.hint_lbl = QLabel(
+            "Seuls Brawl Online, Dolphin netplay et Brawlback passent par le tunnel.\n"
+            "OBS, Discord, navigateur et Steam restent sur ta fibre directe."
+        )
+        self.hint_lbl.setObjectName("HintLbl")
+        self.hint_lbl.setWordWrap(True)
+        root.addWidget(self.hint_lbl)
+        root.addStretch(1)
+
+    def _make_kpi(self, layout: QHBoxLayout, key: str, val: str) -> QLabel:
+        box = QFrame()
+        box.setObjectName("KpiBox")
+        bl = QVBoxLayout(box)
+        bl.setContentsMargins(10, 7, 10, 7)
+        bl.setSpacing(2)
+        kl = QLabel(key)
+        kl.setObjectName("KpiKey")
+        vl = QLabel(val)
+        vl.setObjectName("KpiVal")
+        bl.addWidget(kl)
+        bl.addWidget(vl)
+        layout.addWidget(box, 1)
+        return vl
+
+    def _make_path_row(self, parent: QVBoxLayout, label: str, handler) -> QLineEdit:
+        lbl = QLabel(label)
+        lbl.setObjectName("FieldLbl")
+        parent.addWidget(lbl)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        edit = QLineEdit()
+        edit.editingFinished.connect(self._save_from_fields)
+        row.addWidget(edit, 1)
+        btn = QPushButton("…")
+        btn.setObjectName("SmallBtn")
+        btn.setFixedWidth(34)
+        btn.clicked.connect(handler)
+        row.addWidget(btn)
+        parent.addLayout(row)
+        return edit
+
+    def _build_tray(self) -> None:
+        self.tray = QSystemTrayIcon(self.icon_idle, self)
+        self.tray.setToolTip(APP_NAME)
+        menu = QMenu()
+        act_open = QAction("Ouvrir", self)
+        act_open.triggered.connect(self._show_window)
+        self.act_toggle = QAction("Activer le tunnel US East", self)
+        self.act_toggle.triggered.connect(self._on_toggle_clicked)
+        act_launch = QAction("Lancer Brawl Online", self)
+        act_launch.triggered.connect(self._launch_brawl_online)
+        act_quit = QAction("Quitter", self)
+        act_quit.triggered.connect(self._quit_app)
+        menu.addAction(act_open)
+        menu.addAction(self.act_toggle)
+        menu.addAction(act_launch)
+        menu.addSeparator()
+        menu.addAction(act_quit)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.show()
+
+    def _load_fields(self) -> None:
+        self.conf_edit.setText(str(self.settings.get("conf_path") or ""))
+        self.install_edit.setText(str(self.settings.get("install_dir") or ""))
+        self.netplay_edit.setText(str(self.settings.get("netplay_dir") or ""))
+        self.brawlback_edit.setText(str(self.settings.get("brawlback_dir") or ""))
+
+    def _save_from_fields(self) -> None:
+        self.settings["conf_path"] = self.conf_edit.text().strip()
+        self.settings["install_dir"] = self.install_edit.text().strip()
+        self.settings["netplay_dir"] = self.netplay_edit.text().strip()
+        self.settings["brawlback_dir"] = self.brawlback_edit.text().strip()
+        self.settings["auto_tunnel"] = bool(self.auto_chk.isChecked())
+        save_settings(self.settings)
+
+    def _pick_conf(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Choisir un fichier WireGuard", "", "WireGuard (*.conf)")
+        if path:
+            self.conf_edit.setText(path)
+            self._save_from_fields()
+
+    def _pick_install_dir(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "Dossier contenant Brawl Online.exe")
+        if d:
+            self.install_edit.setText(d)
+            self._save_from_fields()
+
+    def _pick_netplay_dir(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "Dossier netplay contenant Dolphin.exe")
+        if d:
+            self.netplay_edit.setText(d)
+            self._save_from_fields()
+
+    def _pick_brawlback_dir(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "Dossier contenant Brawlback Client.exe")
+        if d:
+            self.brawlback_edit.setText(d)
+            self._save_from_fields()
+
+    def _redetect_paths(self) -> None:
+        inst, netp = detect_brawl_online_paths()
+        bb = detect_brawlback_dir()
+        if inst:
+            self.install_edit.setText(inst)
+        if netp:
+            self.netplay_edit.setText(netp)
+        if bb:
+            self.brawlback_edit.setText(bb)
+        self._save_from_fields()
+        self.hint_lbl.setText(
+            f"Détecté : {'BO' if inst else 'BO -'} · {'Netplay' if netp else 'Netplay -'} · {'Brawlback' if bb else 'Brawlback -'}"
+        )
+
+    def _on_auto_toggled(self, checked: bool) -> None:
+        self._manual_override = None
+        self._save_from_fields()
+        self._update_status_ui()
+
+    def _on_toggle_clicked(self) -> None:
+        if self.ctrl.running:
+            self._manual_override = False
+            self._stop_tunnel()
+        else:
+            self._manual_override = True
+            self._start_tunnel()
+
+    def _start_tunnel(self) -> None:
+        if self._busy:
+            return
+        self._save_from_fields()
+        if not is_admin():
+            if self._admin_prompted:
+                self.hint_lbl.setText("Droits Administrateur requis : relance l'appli en Administrateur.")
+                self.hint_lbl.setStyleSheet("color: #f7d57e; font-size: 10.5px;")
+                return
+            self._admin_prompted = True
+            self._timer.stop()
+            res = QMessageBox.question(
+                self,
+                "Droits Administrateur requis",
+                "Créer la carte virtuelle Wintun et router uniquement Brawl Online nécessite les droits Administrateur.\n\nRelancer en Administrateur maintenant ?",
+            )
+            if res == QMessageBox.StandardButton.Yes and relaunch_as_admin():
+                self._quit_app()
+                return
+            self.auto_chk.setChecked(False)
+            self._timer.start()
+            return
+        self._busy = True
+        self.status_lbl.setText("● CONNEXION…")
+        self.status_lbl.setStyleSheet("color: #f7d57e;")
+        self.toggle_btn.setEnabled(False)
+
+        conf_path = self.settings["conf_path"]
+        inst = self.settings["install_dir"]
+        netp = self.settings["netplay_dir"]
+        bb = self.settings.get("brawlback_dir", "")
+
+        def _worker() -> None:
+            ok, err = self.ctrl.start(conf_path, inst, netp, bb)
+            self._busy = False
+            self.stats_ready.emit({"event": "start", "ok": ok, "err": err})
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _stop_tunnel(self) -> None:
+        self.ctrl.stop()
+        self._last_ping_ms = None
+        self._update_status_ui()
+
+    def _launch_brawl_online(self) -> None:
+        inst = Path(self.install_edit.text().strip())
+        exe = inst / "Brawl Online.exe"
+        if not exe.is_file():
+            QMessageBox.warning(self, APP_NAME, f"Introuvable : {exe}")
+            return
+        if not self.ctrl.running and self.auto_chk.isChecked():
+            self._manual_override = None
+            self._start_tunnel()
+        try:
+            subprocess.Popen([str(exe)], cwd=str(inst))
+        except Exception as exc:
+            QMessageBox.warning(self, APP_NAME, str(exc))
+
+    def _tick(self) -> None:
+        if self._busy or self._poll_active:
+            return
+        self._poll_active = True
+
+        def _poll() -> None:
+            bo_up = is_brawl_online_running()
+            stats = self.ctrl.poll_stats() if self.ctrl.running else {}
+            now = time.monotonic()
+            ping_ms = self._last_ping_ms
+            if self.ctrl.running and self.ctrl.endpoint_host and (now - self._last_ping_at) >= 5.0:
+                self._last_ping_at = now
+                ping_ms = ping_host_ms(self.ctrl.endpoint_host)
+            peers = self._last_peers
+            if self.ctrl.running and (now - self._last_peers_at) >= 8.0:
+                self._last_peers_at = now
+                peers = self.ctrl.poll_peers()
+            self.stats_ready.emit({"event": "poll", "bo_up": bo_up, "stats": stats, "ping_ms": ping_ms, "peers": peers})
+
+        threading.Thread(target=_poll, daemon=True).start()
+
+    def _apply_poll_stats(self, payload: dict) -> None:
+        if payload.get("event") == "start":
+            self.toggle_btn.setEnabled(True)
+            if not payload.get("ok"):
+                err = str(payload.get("err") or "Erreur inconnue")
+                self.hint_lbl.setText(f"Erreur : {err[:140]}")
+                self.hint_lbl.setStyleSheet("color: #ff7a8a; font-size: 10.5px;")
+                self.status_lbl.setText("● ERREUR")
+                self.status_lbl.setStyleSheet("color: #ff7a8a;")
+                self.tray.setIcon(self.icon_err)
+            else:
+                self.hint_lbl.setText("Tunnel actif : seuls Brawl Online et Dolphin netplay passent par les USA.")
+                self.hint_lbl.setStyleSheet("color: #5ce6a0; font-size: 10.5px;")
+            self._update_status_ui()
+            return
+
+        self._poll_active = False
+        bo_up = bool(payload.get("bo_up"))
+        stats = payload.get("stats") or {}
+        self._last_ping_ms = payload.get("ping_ms")
+
+        if bo_up != self._last_bo_running:
+            self._last_bo_running = bo_up
+            self._manual_override = None
+
+        if self.auto_chk.isChecked() and self._manual_override is None:
+            if bo_up and not self.ctrl.running:
+                self._start_tunnel()
+                return
+            if not bo_up and self.ctrl.running:
+                self._stop_tunnel()
+                return
+
+        if self.ctrl.running:
+            self.kpi_ping.setText(f"{self._last_ping_ms} ms" if self._last_ping_ms is not None else "—")
+            self.kpi_conns.setText(str(int(stats.get("tunneled_conns") or 0)))
+            total = int(stats.get("up") or 0) + int(stats.get("down") or 0)
+            self.kpi_data.setText(_fmt_bytes(total))
+            opp = str(stats.get("opponent") or "")
+            self.kpi_opp.setText(opp or "En file")
+            peers = payload.get("peers") or []
+            self._last_peers = peers
+            if peers:
+                online_n = sum(1 for p in peers if p.get("online"))
+                parts = [f"{'●' if p.get('online') else '○'} {p.get('name', '?')}" for p in peers]
+                self.peers_lbl.setText(f"Amis en ligne ({online_n}/{len(peers)}) : " + "  ".join(parts))
+                self.peers_lbl.setStyleSheet("color: #ccf782; font-size: 10.5px; font-weight: 600;")
+            else:
+                self.peers_lbl.setText("Amis en ligne : service VPS non installé")
+                self.peers_lbl.setStyleSheet("color: #6f8299; font-size: 10.5px;")
+        else:
+            self.kpi_ping.setText("—")
+            self.kpi_conns.setText("0")
+            self.kpi_data.setText("0 Ko")
+            self.kpi_opp.setText("—")
+            self.peers_lbl.setText("Amis en ligne : —")
+            self.peers_lbl.setStyleSheet("color: #6f8299; font-size: 10.5px;")
+        self._update_status_ui()
+
+    def _update_status_ui(self) -> None:
+        if self.ctrl.running:
+            self.status_lbl.setText("● US EAST ACTIF")
+            self.status_lbl.setStyleSheet("color: #ccf782;")
+            self.toggle_btn.setText("Couper le tunnel US East")
+            self.toggle_btn.setObjectName("ToggleOff")
+            self.act_toggle.setText("Couper le tunnel US East")
+            self.tray.setIcon(self.icon_on)
+            ping_s = f"{self._last_ping_ms} ms" if self._last_ping_ms is not None else "..."
+            self.tray.setToolTip(f"{APP_NAME} — ACTIF ({ping_s})")
+        elif self.auto_chk.isChecked():
+            self.status_lbl.setText("● VEILLE (AUTO)")
+            self.status_lbl.setStyleSheet("color: #889bb0;")
+            self.toggle_btn.setText("Activer le tunnel US East")
+            self.toggle_btn.setObjectName("ToggleOn")
+            self.act_toggle.setText("Activer le tunnel US East")
+            self.tray.setIcon(self.icon_idle)
+            self.tray.setToolTip(f"{APP_NAME} — En attente de Brawl Online")
+        else:
+            self.status_lbl.setText("● ARRÊTÉ")
+            self.status_lbl.setStyleSheet("color: #889bb0;")
+            self.toggle_btn.setText("Activer le tunnel US East")
+            self.toggle_btn.setObjectName("ToggleOn")
+            self.act_toggle.setText("Activer le tunnel US East")
+            self.tray.setIcon(self.icon_idle)
+            self.tray.setToolTip(f"{APP_NAME} — Arrêté")
+        self.toggle_btn.style().unpolish(self.toggle_btn)
+        self.toggle_btn.style().polish(self.toggle_btn)
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
+            self._show_window()
+
+    def _show_window(self) -> None:
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def closeEvent(self, event) -> None:
+        if not self._quitting and self.tray.isVisible():
+            event.ignore()
+            self.hide()
+            return
+        self.ctrl.stop()
+        super().closeEvent(event)
+
+    def _quit_app(self) -> None:
+        self._quitting = True
+        self._timer.stop()
+        self.ctrl.stop()
+        self.tray.hide()
+        QApplication.quit()
+
+
+def _acquire_single_instance():
+    """Prevent stacking multiple instances of BrawlUSCompanion on Windows."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.CreateMutexW(None, False, "Local\\BrawlUSCompanion_SingleInstance_v1")
+    if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        return False
+    return handle
+
+
+def main() -> int:
+    mutex = _acquire_single_instance()
+    if mutex is False:
+        return 0
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    win = CompanionWindow()
+    win.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,717 @@
+"""Core backend for Brawl Online US East Companion (sing-box + Wintun per-app WireGuard)."""
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+
+
+APP_NAME = "Brawl Online US Companion"
+CLASH_API_HOST = "127.0.0.1"
+CLASH_API_PORT = 19095
+
+
+def get_app_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def get_bin_dir() -> Path:
+    app_dir = get_app_dir()
+    for cand in (app_dir / "bin", app_dir):
+        if (cand / "sing-box.exe").is_file():
+            return cand
+    if getattr(sys, "_MEIPASS", None):
+        meipass = Path(sys._MEIPASS) / "bin"
+        if (meipass / "sing-box.exe").is_file():
+            return meipass
+    return app_dir / "bin"
+
+
+def is_admin() -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def relaunch_as_admin() -> bool:
+    if sys.platform != "win32":
+        return False
+    if getattr(sys, "frozen", False):
+        exe = sys.executable
+        params = subprocess.list2cmdline(sys.argv[1:])
+    else:
+        exe = sys.executable
+        params = subprocess.list2cmdline([str(Path(sys.argv[0]).resolve()), *sys.argv[1:]])
+    rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, str(get_app_dir()), 1)
+    return rc > 32
+
+
+@dataclass
+class WireGuardConfig:
+    private_key: str
+    addresses: list[str]
+    dns_servers: list[str]
+    mtu: int
+    peer_public_key: str
+    peer_preshared_key: str
+    endpoint_host: str
+    endpoint_port: int
+    allowed_ips: list[str]
+    persistent_keepalive: int
+    source_path: str = ""
+
+
+def parse_wireguard_conf(path: Path) -> WireGuardConfig:
+    """Parse a standard WireGuard .conf file into a structured WireGuardConfig."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    section = ""
+    iface: dict[str, str] = {}
+    peer: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip().lower()
+            continue
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip().lower()
+        v = v.strip()
+        if section == "interface":
+            iface[k] = v
+        elif section == "peer" and k not in peer:
+            peer[k] = v
+
+    priv = iface.get("privatekey", "").strip()
+    pub = peer.get("publickey", "").strip()
+    endpoint = peer.get("endpoint", "").strip()
+    if not priv or not pub or not endpoint:
+        raise ValueError("Fichier .conf invalide (PrivateKey, PublicKey ou Endpoint manquant).")
+
+    # Split host:port (handles IPv4, hostname, and [IPv6]:port)
+    if endpoint.startswith("[") and "]:" in endpoint:
+        ep_host, ep_port_s = endpoint[1:].rsplit("]:", 1)
+    elif ":" in endpoint:
+        ep_host, ep_port_s = endpoint.rsplit(":", 1)
+    else:
+        raise ValueError(f"Endpoint invalide : {endpoint}")
+    ep_port = int(ep_port_s)
+
+    addresses = [a.strip() for a in iface.get("address", "10.8.0.2/32").split(",") if a.strip()]
+    addresses = [a if "/" in a else f"{a}/32" for a in addresses]
+    dns_servers = [d.strip() for d in iface.get("dns", "1.1.1.1").split(",") if d.strip()]
+    allowed_ips = [a.strip() for a in peer.get("allowedips", "0.0.0.0/0").split(",") if a.strip()]
+    try:
+        mtu = int(iface.get("mtu", "1380"))
+    except ValueError:
+        mtu = 1380
+    try:
+        keepalive = int(peer.get("persistentkeepalive", "25"))
+    except ValueError:
+        keepalive = 25
+
+    return WireGuardConfig(
+        private_key=priv,
+        addresses=addresses,
+        dns_servers=dns_servers or ["1.1.1.1"],
+        mtu=max(1280, min(1420, mtu)),
+        peer_public_key=pub,
+        peer_preshared_key=peer.get("presharedkey", "").strip(),
+        endpoint_host=ep_host.strip(),
+        endpoint_port=ep_port,
+        allowed_ips=allowed_ips or ["0.0.0.0/0"],
+        persistent_keepalive=max(0, keepalive),
+        source_path=str(path),
+    )
+
+
+def find_default_conf() -> Path | None:
+    """Locate a WireGuard .conf file automatically next to the app or in Desktop/Downloads."""
+    app_dir = get_app_dir()
+    for base in (app_dir, app_dir / "config", Path.home() / "Desktop"):
+        if not base.is_dir():
+            continue
+        confs = sorted(base.glob("*.conf"))
+        for preferred in ("us-east.conf", "brawl-us.conf"):
+            for c in confs:
+                if c.name.lower() == preferred:
+                    return c
+        if confs:
+            return confs[0]
+    return None
+
+
+def detect_brawl_online_paths() -> tuple[str, str]:
+    """Auto-detect (install_dir, netplay_dir) for Brawl Online on any Windows PC."""
+    # 1. Netplay Dolphin folder (always under %APPDATA%\Brawl Online\netplay)
+    netplay_dir = ""
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        cand = Path(appdata) / "Brawl Online" / "netplay"
+        if (cand / "Dolphin.exe").is_file() or cand.is_dir():
+            netplay_dir = str(cand)
+
+    # 2. Install folder containing Brawl Online.exe
+    install_dir = ""
+    # 2a. Check running process first (exact truth!)
+    if sys.platform == "win32":
+        try:
+            out = subprocess.check_output(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "(Get-CimInstance Win32_Process -Filter \"Name='Brawl Online.exe'\" | Select-Object -First 1 -ExpandProperty ExecutablePath)",
+                ],
+                text=True,
+                timeout=4,
+                creationflags=0x08000000,
+            ).strip()
+            if out and Path(out).is_file():
+                install_dir = str(Path(out).resolve().parent)
+        except Exception:
+            pass
+
+    # 2b. Registry Uninstall keys
+    if not install_dir and sys.platform == "win32":
+        try:
+            import winreg
+            for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                for sub in (
+                    r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+                    r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+                ):
+                    try:
+                        with winreg.OpenKey(hive, sub) as key:
+                            for i in range(winreg.QueryInfoKey(key)[0]):
+                                try:
+                                    sname = winreg.EnumKey(key, i)
+                                    with winreg.OpenKey(key, sname) as sk:
+                                        try:
+                                            disp = str(winreg.QueryValueEx(sk, "DisplayName")[0])
+                                        except OSError:
+                                            continue
+                                        if "brawl online" not in disp.lower():
+                                            continue
+                                        for val_name in ("InstallLocation", "DisplayIcon"):
+                                            try:
+                                                raw = str(winreg.QueryValueEx(sk, val_name)[0]).split(",")[0].strip().strip('"')
+                                                p = Path(raw)
+                                                if p.is_file() and p.name.lower() == "brawl online.exe":
+                                                    install_dir = str(p.parent)
+                                                    break
+                                                if p.is_dir() and (p / "Brawl Online.exe").is_file():
+                                                    install_dir = str(p)
+                                                    break
+                                            except OSError:
+                                                continue
+                                        if install_dir:
+                                            break
+                                except OSError:
+                                    continue
+                    except OSError:
+                        continue
+        except Exception:
+            pass
+
+    # 2c. Common directories & drive roots
+    if not install_dir:
+        candidates: list[Path] = []
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            candidates.append(Path(local_app) / "Programs" / "Brawl Online")
+            candidates.append(Path(local_app) / "Brawl Online")
+        for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+            root = Path(f"{letter}:\\")
+            if root.is_dir():
+                candidates.extend([
+                    root / "BrawlOnline" / "Brawl Online",
+                    root / "BrawlOnline",
+                    root / "Brawl Online",
+                    root / "Program Files" / "Brawl Online",
+                ])
+        for cand in candidates:
+            try:
+                if (cand / "Brawl Online.exe").is_file():
+                    install_dir = str(cand)
+                    break
+            except OSError:
+                continue
+
+    return install_dir, netplay_dir
+
+
+def detect_brawlback_dir() -> str:
+    """Auto-detect the Brawlback Client installation directory on Windows."""
+    if sys.platform == "win32":
+        try:
+            out = subprocess.check_output(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "(Get-CimInstance Win32_Process -Filter \"Name='Brawlback Client.exe'\" | Select-Object -First 1 -ExpandProperty ExecutablePath)",
+                ],
+                text=True,
+                timeout=4,
+                creationflags=0x08000000,
+            ).strip()
+            if out and Path(out).is_file():
+                return str(Path(out).resolve().parent)
+        except Exception:
+            pass
+
+    candidates: list[Path] = []
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        candidates.append(Path(local_app) / "Programs" / "Brawlback Client")
+        candidates.append(Path(local_app) / "Brawlback Client")
+    for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+        root = Path(f"{letter}:\\")
+        if root.is_dir():
+            candidates.extend([
+                root / "Brawlback Client",
+                root / "Brawlback",
+                root / "Program Files" / "Brawlback Client",
+            ])
+    for cand in candidates:
+        try:
+            if (cand / "Brawlback Client.exe").is_file() or (cand / "Dolphin" / "brawlback-dolphin-nogui.exe").is_file():
+                return str(cand)
+        except OSError:
+            continue
+    return ""
+
+
+def _dir_to_windows_regex(folder: str) -> str:
+    norm = os.path.normpath(folder).rstrip("\\/")
+    return f"(?i)^{re.escape(norm)}\\\\.*\\.exe$"
+
+
+def build_singbox_config(
+    wg: WireGuardConfig,
+    install_dir: str,
+    netplay_dir: str,
+    brawlback_dir: str = "",
+    *,
+    clash_port: int = CLASH_API_PORT,
+    log_file: str = "",
+) -> dict:
+    """Build a sing-box v1.14 config that routes ONLY Brawl Online, netplay Dolphin, and Brawlback via WireGuard."""
+    regexes: list[str] = []
+    seen: set[str] = set()
+    for d in (install_dir, netplay_dir, brawlback_dir):
+        d = (d or "").strip()
+        if not d:
+            continue
+        rx = _dir_to_windows_regex(d)
+        if rx not in seen:
+            seen.add(rx)
+            regexes.append(rx)
+    if not regexes:
+        raise ValueError("Aucun dossier Brawl Online / Brawlback configuré.")
+
+    dns_ip = next((d for d in wg.dns_servers if ":" not in d), "1.1.1.1")
+    peer_obj: dict = {
+        "address": wg.endpoint_host,
+        "port": wg.endpoint_port,
+        "public_key": wg.peer_public_key,
+        "allowed_ips": wg.allowed_ips,
+    }
+    if wg.peer_preshared_key:
+        peer_obj["pre_shared_key"] = wg.peer_preshared_key
+    if wg.persistent_keepalive > 0:
+        peer_obj["persistent_keepalive_interval"] = wg.persistent_keepalive
+
+    # IPv4-only address list if server only routes IPv4
+    tun_addrs = ["172.19.0.1/30"]
+    wg_addrs = wg.addresses if any(":" in a for a in wg.addresses) else [a for a in wg.addresses if ":" not in a]
+    if not wg_addrs:
+        wg_addrs = ["10.8.0.2/32"]
+
+    log_cfg: dict = {"level": "warn", "timestamp": True}
+    if log_file:
+        log_cfg["output"] = log_file
+
+    return {
+        "log": log_cfg,
+        "experimental": {
+            "clash_api": {
+                "external_controller": f"{CLASH_API_HOST}:{clash_port}",
+            }
+        },
+        "dns": {
+            "servers": [
+                {
+                    "tag": "dns-local",
+                    "type": "local",
+                },
+                {
+                    "tag": "dns-us",
+                    "type": "udp",
+                    "server": dns_ip,
+                    "detour": "wg-us",
+                },
+            ],
+            "rules": [
+                {
+                    "process_path_regex": regexes,
+                    "server": "dns-us",
+                }
+            ],
+            "final": "dns-local",
+            "strategy": "ipv4_only",
+        },
+        "inbounds": [
+            {
+                "type": "tun",
+                "tag": "tun-in",
+                "interface_name": "bo-us-tun",
+                "address": tun_addrs,
+                "mtu": wg.mtu,
+                "auto_route": True,
+                "strict_route": False,
+                "route_exclude_address": [f"{wg.endpoint_host}/32"] if ":" not in wg.endpoint_host else [],
+                "stack": "mixed",
+            }
+        ],
+        "endpoints": [
+            {
+                "type": "wireguard",
+                "tag": "wg-us",
+                "system": False,
+                "address": wg_addrs,
+                "private_key": wg.private_key,
+                "mtu": wg.mtu,
+                "peers": [peer_obj],
+            }
+        ],
+        "outbounds": [
+            {
+                "type": "direct",
+                "tag": "direct",
+            }
+        ],
+        "route": {
+            "auto_detect_interface": True,
+            "default_domain_resolver": "dns-local",
+            "rules": [
+                {
+                    "port": 53,
+                    "action": "hijack-dns",
+                },
+                {
+                    "ip_cidr": ["10.8.0.1/32"],
+                    "outbound": "wg-us",
+                },
+                {
+                    "ip_is_private": True,
+                    "outbound": "direct",
+                },
+                {
+                    "process_path_regex": regexes,
+                    "outbound": "wg-us",
+                },
+            ],
+            "final": "direct",
+        },
+    }
+
+
+def load_settings() -> dict:
+    path = get_app_dir() / "companion_config.json"
+    install_dir, netplay_dir = detect_brawl_online_paths()
+    brawlback_dir = detect_brawlback_dir()
+    def_conf = find_default_conf()
+    defaults = {
+        "conf_path": str(def_conf) if def_conf else "",
+        "install_dir": install_dir,
+        "netplay_dir": netplay_dir,
+        "brawlback_dir": brawlback_dir,
+        "auto_tunnel": True,
+    }
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                defaults.update({k: v for k, v in loaded.items() if v is not None})
+        except (OSError, ValueError):
+            pass
+    # Refresh missing auto-detected fields
+    if not defaults.get("install_dir") or not Path(defaults["install_dir"]).is_dir():
+        defaults["install_dir"] = install_dir
+    if not defaults.get("netplay_dir") or not Path(defaults["netplay_dir"]).is_dir():
+        defaults["netplay_dir"] = netplay_dir
+    if not defaults.get("brawlback_dir") or not Path(defaults["brawlback_dir"]).is_dir():
+        defaults["brawlback_dir"] = brawlback_dir
+    if not defaults.get("conf_path") or not Path(defaults["conf_path"]).is_file():
+        if def_conf:
+            defaults["conf_path"] = str(def_conf)
+    return defaults
+
+
+def save_settings(settings: dict) -> None:
+    path = get_app_dir() / "companion_config.json"
+    try:
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def is_game_client_running() -> bool:
+    """Return True if Brawl Online or Brawlback Client (or its headless Dolphin) is running."""
+    if sys.platform != "win32":
+        return False
+    try:
+        out = subprocess.check_output(
+            ["tasklist", "/FO", "CSV", "/NH"],
+            text=True,
+            timeout=3,
+            creationflags=0x08000000,
+        )
+        low = out.lower()
+        return (
+            '"brawl online.exe"' in low
+            or '"brawlback client.exe"' in low
+            or '"brawlback-dolphin-nogui.exe"' in low
+        )
+    except Exception:
+        return False
+
+
+def is_brawl_online_running() -> bool:
+    return is_game_client_running()
+
+
+def ping_host_ms(host: str) -> int | None:
+    if not host:
+        return None
+    try:
+        out = subprocess.check_output(
+            ["ping", "-n", "1", "-w", "1500", host],
+            text=True,
+            timeout=3,
+            creationflags=0x08000000 if sys.platform == "win32" else 0,
+        )
+        m = re.search(r"(?:time|temps)[=<]\s*(\d+)\s*ms", out, re.IGNORECASE)
+        if m:
+            return int(m.group(1))
+    except Exception:
+        pass
+    return None
+
+
+class TunnelController:
+    """Manages the sing-box.exe subprocess, Clash API telemetry, and opponent geolocation."""
+
+    def __init__(self, clash_port: int = CLASH_API_PORT):
+        self.clash_port = clash_port
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+        self._active_conf_path: Path | None = None
+        self._endpoint_host = ""
+        self._session_up = 0
+        self._session_down = 0
+        self._last_error = ""
+        self._ip_cache: dict[str, str] = {}
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    @property
+    def running(self) -> bool:
+        with self._lock:
+            return self._proc is not None and self._proc.poll() is None
+
+    @property
+    def endpoint_host(self) -> str:
+        with self._lock:
+            return self._endpoint_host
+
+    @property
+    def last_error(self) -> str:
+        with self._lock:
+            return self._last_error
+
+    def start(self, conf_path: str, install_dir: str, netplay_dir: str, brawlback_dir: str = "") -> tuple[bool, str]:
+        self.stop()
+        bin_exe = get_bin_dir() / "sing-box.exe"
+        if not bin_exe.is_file():
+            err = f"sing-box.exe introuvable dans {get_bin_dir()}"
+            with self._lock:
+                self._last_error = err
+            return False, err
+
+        cp = Path(conf_path)
+        if not cp.is_file():
+            err = "Fichier .conf introuvable. Importe ton profil WireGuard."
+            with self._lock:
+                self._last_error = err
+            return False, err
+
+        try:
+            wg = parse_wireguard_conf(cp)
+            cfg_dir = get_app_dir() / "runtime"
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            log_file = cfg_dir / "sing-box.log"
+            cfg_obj = build_singbox_config(
+                wg,
+                install_dir,
+                netplay_dir,
+                brawlback_dir,
+                clash_port=self.clash_port,
+                log_file=str(log_file),
+            )
+            cfg_file = cfg_dir / "sing-box.json"
+            cfg_file.write_text(json.dumps(cfg_obj, indent=2), encoding="utf-8")
+        except Exception as exc:
+            err = str(exc)
+            with self._lock:
+                self._last_error = err
+            return False, err
+
+        # Pre-flight validation using sing-box check
+        chk = subprocess.run(
+            [str(bin_exe), "check", "-c", str(cfg_file)],
+            capture_output=True,
+            text=True,
+            creationflags=0x08000000 if sys.platform == "win32" else 0,
+        )
+        if chk.returncode != 0:
+            err = (chk.stderr or chk.stdout or "Configuration sing-box invalide").strip()
+            with self._lock:
+                self._last_error = err
+            return False, err
+
+        try:
+            proc = subprocess.Popen(
+                [str(bin_exe), "run", "-c", str(cfg_file)],
+                cwd=str(get_bin_dir()),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                creationflags=0x08000000 if sys.platform == "win32" else 0,
+            )
+        except Exception as exc:
+            err = f"Impossible de lancer sing-box : {exc}"
+            with self._lock:
+                self._last_error = err
+            return False, err
+
+        time.sleep(0.9)
+        if proc.poll() is not None:
+            stderr = (proc.stderr.read() if proc.stderr else "").strip()
+            err = stderr or "sing-box s'est arrêté au démarrage (droits Admin requis ?)"
+            with self._lock:
+                self._last_error = err
+            return False, err
+
+        with self._lock:
+            self._proc = proc
+            self._active_conf_path = cfg_file
+            self._endpoint_host = wg.endpoint_host
+            self._session_up = 0
+            self._session_down = 0
+            self._last_error = ""
+        return True, ""
+
+    def stop(self) -> None:
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def poll_stats(self) -> dict:
+        """Query sing-box Clash API for live tunneled traffic & opponent UDP region."""
+        if not self.running:
+            return {"up": 0, "down": 0, "opponent": "", "tunneled_conns": 0}
+        try:
+            with self._opener.open(f"http://{CLASH_API_HOST}:{self.clash_port}/connections", timeout=1.0) as r:
+                data = json.loads(r.read().decode("utf-8", "replace"))
+        except Exception:
+            return {"up": self._session_up, "down": self._session_down, "opponent": "", "tunneled_conns": 0}
+
+        up = int(data.get("uploadTotal") or 0)
+        down = int(data.get("downloadTotal") or 0)
+        self._session_up = up
+        self._session_down = down
+
+        conns = data.get("connections") or []
+        tunneled = 0
+        best_udp_ip = ""
+        best_udp_bytes = 0
+        for c in conns:
+            chains = c.get("chains") or []
+            if "wg-us" not in chains:
+                continue
+            tunneled += 1
+            meta = c.get("metadata") or {}
+            if str(meta.get("network") or "").lower() == "udp":
+                dst_ip = str(meta.get("destinationIP") or "")
+                dst_port = int(meta.get("destinationPort") or 0)
+                if not dst_ip or dst_port in (53, 443) or dst_ip == "15.204.242.219":
+                    continue
+                total_b = int(c.get("upload") or 0) + int(c.get("download") or 0)
+                if total_b > best_udp_bytes:
+                    best_udp_bytes = total_b
+                    best_udp_ip = dst_ip
+
+        opp_label = ""
+        if best_udp_ip and best_udp_bytes > 2048:
+            opp_label = self._lookup_ip_region(best_udp_ip)
+
+        return {"up": up, "down": down, "opponent": opp_label, "tunneled_conns": tunneled}
+
+    def poll_peers(self, url: str = "http://10.8.0.1:8787/peers") -> list[dict]:
+        """Query the private WireGuard-only peer status endpoint (10.8.0.1:8787) if installed on VPS."""
+        if not self.running:
+            return []
+        try:
+            with self._opener.open(url, timeout=1.5) as r:
+                if r.status != 200:
+                    return []
+                data = json.loads(r.read().decode("utf-8", "replace"))
+                peers = data.get("peers")
+                return peers if isinstance(peers, list) else []
+        except Exception:
+            return []
+
+    def _lookup_ip_region(self, ip: str) -> str:
+        if ip in self._ip_cache:
+            return self._ip_cache[ip]
+        try:
+            with self._opener.open(f"https://ipinfo.io/{ip}/json", timeout=3.0) as r:
+                d = json.loads(r.read().decode("utf-8", "replace"))
+            cc = str(d.get("country") or "").upper()
+            city = str(d.get("city") or "")
+            reg = str(d.get("region") or "")
+            label = f"{cc} · {city or reg}".strip(" ·") if cc else ip
+            self._ip_cache[ip] = label
+            return label
+        except Exception:
+            self._ip_cache[ip] = ip
+            return ip

@@ -1,0 +1,26 @@
+# Python / virtualenv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# PyInstaller build & portable packages
+build/
+dist/
+bin/
+*.spec
+
+# Runtime state, logs, and PRIVATE WireGuard configs
+runtime/
+companion_config.json
+*.json.tmp
+*.conf
+*.key
+*.pub
+*.log
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
