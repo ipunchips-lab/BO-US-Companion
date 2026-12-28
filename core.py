@@ -310,13 +310,15 @@ def build_singbox_config(
     netplay_dir: str,
     brawlback_dir: str = "",
     *,
+    include_launcher: bool = True,
     clash_port: int = CLASH_API_PORT,
     log_file: str = "",
 ) -> dict:
-    """Build a sing-box v1.14 config that routes ONLY Brawl Online, netplay Dolphin, and Brawlback via WireGuard."""
+    """Build a sing-box v1.14 config that routes ONLY netplay game engines (+ optional launcher) via WireGuard."""
+    dirs = (install_dir, netplay_dir, brawlback_dir) if include_launcher else (netplay_dir, brawlback_dir)
     regexes: list[str] = []
     seen: set[str] = set()
-    for d in (install_dir, netplay_dir, brawlback_dir):
+    for d in dirs:
         d = (d or "").strip()
         if not d:
             continue
@@ -445,6 +447,7 @@ def load_settings() -> dict:
         "netplay_dir": netplay_dir,
         "brawlback_dir": brawlback_dir,
         "auto_tunnel": True,
+        "auto_mode": "matchmaking",  # "matchmaking" | "launcher"
     }
     if path.is_file():
         try:
@@ -476,29 +479,72 @@ def save_settings(settings: dict) -> None:
         pass
 
 
-def is_game_client_running() -> bool:
-    """Return True if Brawl Online or Brawlback Client (or its headless Dolphin) is running."""
+def _running_process_names() -> set[str]:
+    """Return lowercase process executable names instantly (<0.2 ms) using Win32 Toolhelp32."""
     if sys.platform != "win32":
-        return False
+        return set()
+    import ctypes.wintypes as wt
+
+    TH32CS_SNAPPROCESS = 0x00000002
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wt.DWORD),
+            ("cntUsage", wt.DWORD),
+            ("th32ProcessID", wt.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wt.DWORD),
+            ("cntThreads", wt.DWORD),
+            ("th32ParentProcessID", wt.DWORD),
+            ("pcPriClassBase", wt.LONG),
+            ("dwFlags", wt.DWORD),
+            ("szExeFile", wt.WCHAR * 260),
+        ]
+
+    k32 = ctypes.windll.kernel32
+    snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snap == ctypes.c_void_p(-1).value or snap == -1:
+        return set()
+    names: set[str] = set()
     try:
-        out = subprocess.check_output(
-            ["tasklist", "/FO", "CSV", "/NH"],
-            text=True,
-            timeout=3,
-            creationflags=0x08000000,
-        )
-        low = out.lower()
-        return (
-            '"brawl online.exe"' in low
-            or '"brawlback client.exe"' in low
-            or '"brawlback-dolphin-nogui.exe"' in low
-        )
-    except Exception:
-        return False
+        pe = PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if k32.Process32FirstW(snap, ctypes.byref(pe)):
+            while True:
+                names.add(pe.szExeFile.lower())
+                if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                    break
+    finally:
+        k32.CloseHandle(snap)
+    return names
+
+
+def is_matchmaking_running() -> bool:
+    """True only while a Brawl Online or Brawlback game/matchmaking engine is running."""
+    names = _running_process_names()
+    return (
+        "wiicompiled.exe" in names
+        or "dolphin.exe" in names
+        or "brawlback-dolphin-nogui.exe" in names
+    )
+
+
+def is_game_client_running(mode: str = "matchmaking") -> bool:
+    """Return True if the selected trigger mode (matchmaking or launcher) is active."""
+    if mode == "matchmaking":
+        return is_matchmaking_running()
+    names = _running_process_names()
+    return (
+        "brawl online.exe" in names
+        or "brawlback client.exe" in names
+        or "wiicompiled.exe" in names
+        or "dolphin.exe" in names
+        or "brawlback-dolphin-nogui.exe" in names
+    )
 
 
 def is_brawl_online_running() -> bool:
-    return is_game_client_running()
+    return is_game_client_running("launcher")
 
 
 def ping_host_ms(host: str) -> int | None:
@@ -549,7 +595,15 @@ class TunnelController:
         with self._lock:
             return self._last_error
 
-    def start(self, conf_path: str, install_dir: str, netplay_dir: str, brawlback_dir: str = "") -> tuple[bool, str]:
+    def start(
+        self,
+        conf_path: str,
+        install_dir: str,
+        netplay_dir: str,
+        brawlback_dir: str = "",
+        *,
+        include_launcher: bool = True,
+    ) -> tuple[bool, str]:
         self.stop()
         bin_exe = get_bin_dir() / "sing-box.exe"
         if not bin_exe.is_file():
@@ -575,6 +629,7 @@ class TunnelController:
                 install_dir,
                 netplay_dir,
                 brawlback_dir,
+                include_launcher=include_launcher,
                 clash_port=self.clash_port,
                 log_file=str(log_file),
             )
