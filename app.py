@@ -71,9 +71,22 @@ QLabel#TitleLbl {
 }
 QLabel#StatusLbl {
     font-size: 11px;
-    font-weight: 800;
+    font-weight: 900;
     letter-spacing: 0.6px;
-    color: #889bb0;
+    padding: 4px 10px;
+    border-radius: 99px;
+    color: #9cc7f0;
+    background-color: #162231;
+    border: 1px solid #35506d;
+}
+QLabel#StateBanner {
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 6px 10px;
+    border-radius: 8px;
+    color: #b7c8da;
+    background-color: #141d29;
+    border: 1px solid #243347;
 }
 QLabel#KpiKey {
     font-size: 9.5px;
@@ -186,7 +199,7 @@ class CompanionWindow(QWidget):
         super().__init__()
         self.setObjectName("Root")
         self.setWindowTitle(APP_NAME)
-        self.setFixedSize(460, 622)
+        self.setFixedSize(460, 656)
 
         self.settings = load_settings()
         self.ctrl = TunnelController()
@@ -202,6 +215,8 @@ class CompanionWindow(QWidget):
         self._poll_active = False
 
         self.icon_idle = _make_tray_icon("#889bb0")
+        self.icon_wait = _make_tray_icon("#77baf2")
+        self.icon_conn = _make_tray_icon("#f7d57e")
         self.icon_on = _make_tray_icon("#ccf782")
         self.icon_err = _make_tray_icon("#ff7a8a")
 
@@ -224,9 +239,9 @@ class CompanionWindow(QWidget):
         root.setSpacing(10)
 
         # Header card
-        hdr = QFrame()
-        hdr.setObjectName("HeaderCard")
-        hl = QVBoxLayout(hdr)
+        self.hdr_card = QFrame()
+        self.hdr_card.setObjectName("HeaderCard")
+        hl = QVBoxLayout(self.hdr_card)
         hl.setContentsMargins(14, 12, 14, 12)
         hl.setSpacing(8)
 
@@ -238,10 +253,14 @@ class CompanionWindow(QWidget):
         title.setObjectName("TitleLbl")
         top.addWidget(title)
         top.addStretch(1)
-        self.status_lbl = QLabel("● ARRÊTÉ")
+        self.status_lbl = QLabel("○ ARRÊTÉ")
         self.status_lbl.setObjectName("StatusLbl")
         top.addWidget(self.status_lbl)
         hl.addLayout(top)
+
+        self.state_banner = QLabel("ARRÊTÉ — Trafic 100 % sur ta fibre locale")
+        self.state_banner.setObjectName("StateBanner")
+        hl.addWidget(self.state_banner)
 
         kpis = QHBoxLayout()
         kpis.setSpacing(6)
@@ -278,7 +297,7 @@ class CompanionWindow(QWidget):
         launch_btn.clicked.connect(self._launch_brawl_online)
         actions.addWidget(launch_btn)
         hl.addLayout(actions)
-        root.addWidget(hdr)
+        root.addWidget(self.hdr_card)
 
         # Config card
         cfg = QFrame()
@@ -466,8 +485,12 @@ class CompanionWindow(QWidget):
             self._timer.start()
             return
         self._busy = True
+        self.hdr_card.setStyleSheet("QFrame#HeaderCard { background-color: #151812; border: 2px solid #b5973b; border-radius: 12px; }")
         self.status_lbl.setText("● CONNEXION…")
-        self.status_lbl.setStyleSheet("color: #f7d57e;")
+        self.status_lbl.setStyleSheet("color: #f7d57e; background-color: #2b2412; border: 1px solid #b5973b; border-radius: 99px; padding: 4px 10px; font-weight: 900; font-size: 11px;")
+        self.state_banner.setText("CONNEXION EN COURS — Démarrage du tunnel US East…")
+        self.state_banner.setStyleSheet("color: #f7d57e; background-color: #241f12; border: 1px solid #6e5b27; border-radius: 8px; padding: 6px 10px; font-weight: 700; font-size: 11.5px;")
+        self.tray.setIcon(self.icon_conn)
         self.toggle_btn.setEnabled(False)
 
         conf_path = self.settings["conf_path"]
@@ -531,9 +554,14 @@ class CompanionWindow(QWidget):
                 err = str(payload.get("err") or "Erreur inconnue")
                 self.hint_lbl.setText(f"Erreur : {err[:140]}")
                 self.hint_lbl.setStyleSheet("color: #ff7a8a; font-size: 10.5px;")
-                self.status_lbl.setText("● ERREUR")
-                self.status_lbl.setStyleSheet("color: #ff7a8a;")
+                self.hdr_card.setStyleSheet("QFrame#HeaderCard { background-color: #1b1116; border: 2px solid #a83c52; border-radius: 12px; }")
+                self.status_lbl.setText("▲ ERREUR")
+                self.status_lbl.setStyleSheet("color: #ff9aa7; background-color: #361722; border: 1px solid #a83c52; border-radius: 99px; padding: 4px 10px; font-weight: 900; font-size: 11px;")
+                self.state_banner.setText("ERREUR — Impossible de démarrer le tunnel (voir ci-dessous)")
+                self.state_banner.setStyleSheet("color: #ff9aa7; background-color: #2a131b; border: 1px solid #6e2937; border-radius: 8px; padding: 6px 10px; font-weight: 700; font-size: 11.5px;")
                 self.tray.setIcon(self.icon_err)
+                self.toggle_btn.setEnabled(True)
+                return
             else:
                 scope_lbl = "Brawl Online + netplay + Brawlback" if self.settings.get("auto_mode") == "launcher" else "Matchmaking / Dolphin (launcher & chat en direct FR)"
                 self.hint_lbl.setText(f"Tunnel actif : {scope_lbl}.")
@@ -586,8 +614,12 @@ class CompanionWindow(QWidget):
 
     def _update_status_ui(self) -> None:
         if self.ctrl.running:
-            self.status_lbl.setText("● US EAST ACTIF")
-            self.status_lbl.setStyleSheet("color: #ccf782;")
+            self.hdr_card.setStyleSheet("QFrame#HeaderCard { background-color: #111b16; border: 2px solid #96c954; border-radius: 12px; }")
+            self.status_lbl.setText("● ACTIF · US EAST")
+            self.status_lbl.setStyleSheet("color: #ccf782; background-color: #1e311d; border: 1px solid #8bbd4d; border-radius: 99px; padding: 4px 10px; font-weight: 900; font-size: 11px;")
+            scope = "moteur de jeu + launcher" if self.settings.get("auto_mode") == "launcher" else "moteur de jeu (chat en direct FR)"
+            self.state_banner.setText(f"TUNNEL US ACTIF — Routage : {scope}")
+            self.state_banner.setStyleSheet("color: #dcfca8; background-color: #182a19; border: 1px solid #3f6e33; border-radius: 8px; padding: 6px 10px; font-weight: 700; font-size: 11.5px;")
             self.toggle_btn.setText("Couper le tunnel US East")
             self.toggle_btn.setObjectName("ToggleOff")
             self.act_toggle.setText("Couper le tunnel US East")
@@ -596,16 +628,26 @@ class CompanionWindow(QWidget):
             self.tray.setToolTip(f"{APP_NAME} — ACTIF ({ping_s})")
         elif self.auto_chk.isChecked():
             is_mm = (self.settings.get("auto_mode") != "launcher")
-            self.status_lbl.setText("● VEILLE (MATCH)" if is_mm else "● VEILLE (LAUNCHER)")
-            self.status_lbl.setStyleSheet("color: #889bb0;")
-            self.toggle_btn.setText("Activer le tunnel US East")
+            self.hdr_card.setStyleSheet("QFrame#HeaderCard { background-color: #101824; border: 1.5px solid #35506d; border-radius: 12px; }")
+            self.status_lbl.setText("● EN ATTENTE (MATCH)" if is_mm else "● EN ATTENTE (BO)")
+            self.status_lbl.setStyleSheet("color: #9cc7f0; background-color: #162638; border: 1px solid #3f6287; border-radius: 99px; padding: 4px 10px; font-weight: 900; font-size: 11px;")
+            self.state_banner.setText(
+                "EN ATTENTE — Lance une file pour activer le tunnel US"
+                if is_mm
+                else "EN ATTENTE — Ouvre Brawl Online ou Brawlback"
+            )
+            self.state_banner.setStyleSheet("color: #b8d3ed; background-color: #14202e; border: 1px solid #2b415a; border-radius: 8px; padding: 6px 10px; font-weight: 700; font-size: 11px;")
+            self.toggle_btn.setText("Forcer l'activation du tunnel US East")
             self.toggle_btn.setObjectName("ToggleOn")
             self.act_toggle.setText("Activer le tunnel US East")
-            self.tray.setIcon(self.icon_idle)
+            self.tray.setIcon(self.icon_wait)
             self.tray.setToolTip(f"{APP_NAME} — En attente {'de la file' if is_mm else 'du launcher'}")
         else:
-            self.status_lbl.setText("● ARRÊTÉ")
-            self.status_lbl.setStyleSheet("color: #889bb0;")
+            self.hdr_card.setStyleSheet("QFrame#HeaderCard { background-color: #10161f; border: 1px solid #202b3a; border-radius: 12px; }")
+            self.status_lbl.setText("○ ARRÊTÉ")
+            self.status_lbl.setStyleSheet("color: #90a2b6; background-color: #18202b; border: 1px solid #2c394a; border-radius: 99px; padding: 4px 10px; font-weight: 900; font-size: 11px;")
+            self.state_banner.setText("ARRÊTÉ — Trafic 100 % sur ta fibre locale (auto off)")
+            self.state_banner.setStyleSheet("color: #90a2b6; background-color: #141a24; border: 1px solid #232f3f; border-radius: 8px; padding: 6px 10px; font-weight: 700; font-size: 11.5px;")
             self.toggle_btn.setText("Activer le tunnel US East")
             self.toggle_btn.setObjectName("ToggleOn")
             self.act_toggle.setText("Activer le tunnel US East")
