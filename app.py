@@ -13,6 +13,7 @@ from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QComboBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -32,7 +33,7 @@ from core import (
     detect_brawl_online_paths,
     detect_brawlback_dir,
     is_admin,
-    is_brawl_online_running,
+    is_game_client_running,
     load_settings,
     ping_host_ms,
     relaunch_as_admin,
@@ -94,7 +95,7 @@ QLabel#HintLbl {
     font-size: 10.5px;
     color: #6f8299;
 }
-QLineEdit {
+QLineEdit, QComboBox {
     background-color: #0a101d;
     border: 1px solid #202b3a;
     border-radius: 7px;
@@ -102,6 +103,11 @@ QLineEdit {
     padding: 4px 8px;
     min-height: 22px;
     font-size: 11.5px;
+}
+QComboBox QAbstractItemView {
+    background-color: #10161f;
+    color: #d6e4d2;
+    selection-background-color: #1f3325;
 }
 QPushButton {
     background-color: #182640;
@@ -180,7 +186,7 @@ class CompanionWindow(QWidget):
         super().__init__()
         self.setObjectName("Root")
         self.setWindowTitle(APP_NAME)
-        self.setFixedSize(460, 588)
+        self.setFixedSize(460, 622)
 
         self.settings = load_settings()
         self.ctrl = TunnelController()
@@ -207,7 +213,7 @@ class CompanionWindow(QWidget):
         self.stats_ready.connect(self._apply_poll_stats)
 
         self._timer = QTimer(self)
-        self._timer.setInterval(2000)
+        self._timer.setInterval(1000)
         self._timer.timeout.connect(self._tick)
         self._timer.start()
         self._update_status_ui()
@@ -256,11 +262,17 @@ class CompanionWindow(QWidget):
         hl.addWidget(self.toggle_btn)
 
         actions = QHBoxLayout()
-        self.auto_chk = QCheckBox("Auto (Brawl Online / Brawlback)")
+        self.auto_chk = QCheckBox("Auto :")
         self.auto_chk.setChecked(bool(self.settings.get("auto_tunnel", True)))
         self.auto_chk.toggled.connect(self._on_auto_toggled)
         actions.addWidget(self.auto_chk)
-        actions.addStretch(1)
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("Matchmaking / En jeu (WiiCompiled)", "matchmaking")
+        self.mode_combo.addItem("Launcher ouvert (BO / Brawlback)", "launcher")
+        cur_mode = str(self.settings.get("auto_mode") or "matchmaking")
+        self.mode_combo.setCurrentIndex(1 if cur_mode == "launcher" else 0)
+        self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
+        actions.addWidget(self.mode_combo, 1)
         launch_btn = QPushButton("Lancer BO")
         launch_btn.setObjectName("SmallBtn")
         launch_btn.clicked.connect(self._launch_brawl_online)
@@ -368,6 +380,7 @@ class CompanionWindow(QWidget):
         self.settings["netplay_dir"] = self.netplay_edit.text().strip()
         self.settings["brawlback_dir"] = self.brawlback_edit.text().strip()
         self.settings["auto_tunnel"] = bool(self.auto_chk.isChecked())
+        self.settings["auto_mode"] = str(self.mode_combo.currentData() or "matchmaking")
         save_settings(self.settings)
 
     def _pick_conf(self) -> None:
@@ -413,6 +426,15 @@ class CompanionWindow(QWidget):
         self._save_from_fields()
         self._update_status_ui()
 
+    def _on_mode_changed(self, idx: int) -> None:
+        self._manual_override = None
+        self._save_from_fields()
+        if self.ctrl.running:
+            # Restart tunnel cleanly with the new launcher/matchmaking routing scope
+            self._start_tunnel()
+        else:
+            self._update_status_ui()
+
     def _on_toggle_clicked(self) -> None:
         if self.ctrl.running:
             self._manual_override = False
@@ -452,9 +474,10 @@ class CompanionWindow(QWidget):
         inst = self.settings["install_dir"]
         netp = self.settings["netplay_dir"]
         bb = self.settings.get("brawlback_dir", "")
+        include_launcher = (self.settings.get("auto_mode") == "launcher")
 
         def _worker() -> None:
-            ok, err = self.ctrl.start(conf_path, inst, netp, bb)
+            ok, err = self.ctrl.start(conf_path, inst, netp, bb, include_launcher=include_launcher)
             self._busy = False
             self.stats_ready.emit({"event": "start", "ok": ok, "err": err})
 
@@ -471,7 +494,7 @@ class CompanionWindow(QWidget):
         if not exe.is_file():
             QMessageBox.warning(self, APP_NAME, f"Introuvable : {exe}")
             return
-        if not self.ctrl.running and self.auto_chk.isChecked():
+        if not self.ctrl.running and self.auto_chk.isChecked() and self.settings.get("auto_mode") == "launcher":
             self._manual_override = None
             self._start_tunnel()
         try:
@@ -485,7 +508,8 @@ class CompanionWindow(QWidget):
         self._poll_active = True
 
         def _poll() -> None:
-            bo_up = is_brawl_online_running()
+            mode = str(self.settings.get("auto_mode") or "matchmaking")
+            bo_up = is_game_client_running(mode)
             stats = self.ctrl.poll_stats() if self.ctrl.running else {}
             now = time.monotonic()
             ping_ms = self._last_ping_ms
@@ -511,7 +535,8 @@ class CompanionWindow(QWidget):
                 self.status_lbl.setStyleSheet("color: #ff7a8a;")
                 self.tray.setIcon(self.icon_err)
             else:
-                self.hint_lbl.setText("Tunnel actif : seuls Brawl Online et Dolphin netplay passent par les USA.")
+                scope_lbl = "Brawl Online + netplay + Brawlback" if self.settings.get("auto_mode") == "launcher" else "Matchmaking / Dolphin (launcher & chat en direct FR)"
+                self.hint_lbl.setText(f"Tunnel actif : {scope_lbl}.")
                 self.hint_lbl.setStyleSheet("color: #5ce6a0; font-size: 10.5px;")
             self._update_status_ui()
             return
@@ -570,13 +595,14 @@ class CompanionWindow(QWidget):
             ping_s = f"{self._last_ping_ms} ms" if self._last_ping_ms is not None else "..."
             self.tray.setToolTip(f"{APP_NAME} — ACTIF ({ping_s})")
         elif self.auto_chk.isChecked():
-            self.status_lbl.setText("● VEILLE (AUTO)")
+            is_mm = (self.settings.get("auto_mode") != "launcher")
+            self.status_lbl.setText("● VEILLE (MATCH)" if is_mm else "● VEILLE (LAUNCHER)")
             self.status_lbl.setStyleSheet("color: #889bb0;")
             self.toggle_btn.setText("Activer le tunnel US East")
             self.toggle_btn.setObjectName("ToggleOn")
             self.act_toggle.setText("Activer le tunnel US East")
             self.tray.setIcon(self.icon_idle)
-            self.tray.setToolTip(f"{APP_NAME} — En attente de Brawl Online")
+            self.tray.setToolTip(f"{APP_NAME} — En attente {'de la file' if is_mm else 'du launcher'}")
         else:
             self.status_lbl.setText("● ARRÊTÉ")
             self.status_lbl.setStyleSheet("color: #889bb0;")

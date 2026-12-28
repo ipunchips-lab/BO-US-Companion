@@ -73,8 +73,17 @@ PersistentKeepalive = 25
             inst or r"E:\BrawlOnline\Brawl Online",
             netp or r"C:\Users\test\AppData\Roaming\Brawl Online\netplay",
             bb or r"C:\Brawlback Client",
+            include_launcher=True,
         )
         assert len(cfg["route"]["rules"][3]["process_path_regex"]) == 3
+        cfg_mm = build_singbox_config(
+            wg,
+            inst or r"E:\BrawlOnline\Brawl Online",
+            netp or r"C:\Users\test\AppData\Roaming\Brawl Online\netplay",
+            bb or r"C:\Brawlback Client",
+            include_launcher=False,
+        )
+        assert len(cfg_mm["route"]["rules"][3]["process_path_regex"]) == 2
         out_json = Path(td) / "sing-box.json"
         out_json.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 

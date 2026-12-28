@@ -4,7 +4,7 @@ Compagnon Windows **portable (zéro installation)** pour router **uniquement Bra
 
 **Tout le reste du PC** (OBS, Discord, navigateur, Steam, téléchargements…) reste sur la fibre locale directe.
 
-> **Téléchargement direct (Windows 64 bits)** : [BrawlUSCompanion-v6.zip](https://github.com/ipunchips-lab/BO-US-Companion/releases/download/v6/BrawlUSCompanion-v6.zip) *(ou [page Releases](https://github.com/ipunchips-lab/BO-US-Companion/releases))*
+> **Téléchargement direct (Windows 64 bits)** : [BrawlUSCompanion-v7.zip](https://github.com/ipunchips-lab/BO-US-Companion/releases/download/v7/BrawlUSCompanion-v7.zip) *(ou [page Releases](https://github.com/ipunchips-lab/BO-US-Companion/releases))*
 
 ---
 
@@ -27,11 +27,11 @@ Aucune installation de WireSock ni du client WireGuard officiel n'est nécessair
    - **`%APPDATA%\Brawl Online\netplay`** (contient `emissary-recomp\program\WiiCompiled.exe` et `Dolphin.exe`)
    - Dossier **Brawlback** (si installé : `Brawlback Client.exe` + `Dolphin\brawlback-dolphin-nogui.exe` + `Dolphin\Dolphin.exe`)
    *(Si un dossier est vide, clique sur **`Auto-détecter dossiers`** ou sélectionne-le avec **`…`**.)*
-5. Laisse **« Auto (Brawl Online / Brawlback) »** coché :
-   - Le tunnel s'active **tout seul** dès que tu ouvres Brawl Online ou Brawlback.
-   - Il se coupe **tout seul** quand tu les fermes.
+5. Laisse **« Auto : Matchmaking / En jeu (WiiCompiled) »** sélectionné :
+   - **En veille dans le launcher** → le tunnel reste coupé (`0` octet sur le VPS, **chat du launcher intact** sur ta fibre directe).
+   - **Dès que tu entres en file / match** (`WiiCompiled.exe`, `Dolphin.exe` ou `brawlback-dolphin-nogui.exe`) → le tunnel s'active **tout seul** sur le moteur de jeu uniquement, puis se coupe dès la fin de la session.
+   - *(Tu peux basculer sur **`Launcher ouvert (BO / Brawlback)`** dans le menu déroulant si tu préfères l'ancien mode.)*
    - Fermer la fenêtre (`×`) réduit simplement l'icône près de l'horloge.
-   - Si Brawl Online était **déjà ouvert** avant l'activation du tunnel, ferme-le et relance-le une fois pour que toutes ses connexions passent par le tunnel.
 
 ### Dépannage rapide
 | Symptôme | Solution |
