@@ -8,7 +8,7 @@ Compagnon Windows **portable (zéro installation)** pour router **uniquement Bra
 
 ---
 
-## 1. Installation rapide (version portable — pour toi et tes amis)
+## 1. Installation rapide (version portable)
 
 Aucune installation de WireSock ni du client WireGuard officiel n'est nécessaire.
 
