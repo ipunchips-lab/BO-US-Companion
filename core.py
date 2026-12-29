@@ -390,6 +390,11 @@ def build_singbox_config(
     if not wg_addrs:
         wg_addrs = ["10.8.0.2/32"]
 
+    # Brawl Online Ranked (ENet) sends 1392-byte UDP get-ticket-resp payloads (1420-byte IPv4 packets).
+    # MTU 1380 drops/fragments them and triggers "Lost connection to the mm server"; 1420 is WireGuard's
+    # default and fits inside both 1500 Ethernet (1480 total) and 1492 PPPoE (1480 total).
+    tunnel_mtu = max(1420, wg.mtu)
+
     log_cfg: dict = {"level": "warn", "timestamp": True}
     if log_file:
         log_cfg["output"] = log_file
@@ -433,7 +438,7 @@ def build_singbox_config(
                 "tag": "tun-in",
                 "interface_name": "bo-us-tun",
                 "address": tun_addrs,
-                "mtu": wg.mtu,
+                "mtu": tunnel_mtu,
                 "auto_route": True,
                 "strict_route": False,
                 "route_exclude_address": [f"{wg.endpoint_host}/32"] if ":" not in wg.endpoint_host else [],
@@ -447,7 +452,7 @@ def build_singbox_config(
                 "system": False,
                 "address": wg_addrs,
                 "private_key": wg.private_key,
-                "mtu": wg.mtu,
+                "mtu": tunnel_mtu,
                 "peers": [peer_obj],
             }
         ],

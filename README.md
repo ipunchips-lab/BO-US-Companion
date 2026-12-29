@@ -4,7 +4,7 @@ Compagnon Windows **portable (zéro installation)** pour router **uniquement Bra
 
 **Tout le reste du PC** (OBS, Discord, navigateur, Steam, téléchargements…) reste sur la fibre locale directe.
 
-> **Téléchargement direct (Windows 64 bits)** : [BrawlUSCompanion-v10.zip](https://github.com/ipunchips-lab/BO-US-Companion/releases/download/v10/BrawlUSCompanion-v10.zip) *(ou [page Releases](https://github.com/ipunchips-lab/BO-US-Companion/releases))*
+> **Téléchargement direct (Windows 64 bits)** : [BrawlUSCompanion-v11.zip](https://github.com/ipunchips-lab/BO-US-Companion/releases/download/v11/BrawlUSCompanion-v11.zip) *(ou [page Releases](https://github.com/ipunchips-lab/BO-US-Companion/releases))*
 
 ---
 
@@ -37,6 +37,7 @@ Aucune installation de WireSock ni du client WireGuard officiel n'est nécessair
 ### Dépannage rapide
 | Symptôme | Solution |
 |---|---|
+| `Lost connection to the mm server` en **Ranked** (alors qu'Unranked marche) | Les paquets ENet Ranked font `1392` octets UDP (`1420` octets IPv4) : assure-toi que le compagnon est en **`v11+`** (force `MTU = 1420` automatiquement) et que `wg0` côté VPS est aussi en **`MTU = 1420`** (`ip link set dev wg0 mtu 1420`). |
 | `Can't reach the server` dans Dolphin | Réactive la couche TCP/IPv6 sur ta carte réseau (PowerShell **Admin**) : `Enable-NetAdapterBinding -Name "Ethernet" -ComponentID ms_tcpip6` *(remplace `"Ethernet"` par `"Wi-Fi"` si besoin)*, puis relance le compagnon. |
 | Chat absent dans Brawl Online | Ferme complètement Brawl Online puis relance-le pendant que le compagnon est sur **`● US EAST ACTIF`**. |
 | `TUNNEL : 0` alors que BO tourne | Même chose : ferme et relance Brawl Online une fois. |

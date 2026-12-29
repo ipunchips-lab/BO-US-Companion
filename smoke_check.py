@@ -112,8 +112,10 @@ PersistentKeepalive = 25
             include_launcher=False,
         )
 
-        # Verify bypass rule precedes wg-us / dns-us in both modes
+        # Verify bypass rule precedes wg-us / dns-us and MTU >= 1420 (Ranked ENet UDP 1392B payloads)
         for label, c, expected_n in (("launcher", cfg, 3), ("matchmaking", cfg_mm, 2)):
+            assert c["inbounds"][0]["mtu"] == 1420, f"{label}: tun-in mtu must be 1420, got {c['inbounds'][0]['mtu']}"
+            assert c["endpoints"][0]["mtu"] == 1420, f"{label}: wg-us mtu must be 1420, got {c['endpoints'][0]['mtu']}"
             dns_rules = c["dns"]["rules"]
             assert dns_rules[0]["server"] == "dns-local", f"{label}: dns bypass must precede dns-us"
             assert dns_rules[1]["server"] == "dns-us"
