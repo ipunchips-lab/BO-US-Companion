@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parent
 
 
 def main() -> int:
-    dist_dir = ROOT / "dist" / "BrawlUSCompanion"
+    dist_dir = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "dist" / "BrawlUSCompanion"
     dist_dir.mkdir(parents=True, exist_ok=True)
     # Preserve user .conf and companion_config.json if present
     exe_path = dist_dir / "BrawlUSCompanion.exe"

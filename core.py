@@ -304,6 +304,47 @@ def _dir_to_windows_regex(folder: str) -> str:
     return f"(?i)^{re.escape(norm)}\\\\.*\\.exe$"
 
 
+def _dir_to_playback_exclude_regex(folder: str) -> str:
+    norm = os.path.normpath(folder).rstrip("\\/")
+    return f"(?i)^{re.escape(norm)}\\\\(?:.*\\\\)?(?:playback|spectate)\\\\.*\\.exe$"
+
+
+_PLAYBACK_TOKENS = (
+    "\\emissary-recomp\\playback\\",
+    "\\emissary-recomp\\spectate\\",
+    "\\netplay\\playback\\",
+    "\\netplay\\spectate\\",
+    "\\brawl online\\playback\\",
+    "\\brawl online\\spectate\\",
+)
+
+_GAME_ENGINE_NAMES = frozenset((
+    "wiicompiled.exe",
+    "dolphin.exe",
+    "brawlback-dolphin-nogui.exe",
+))
+
+_LAUNCHER_NAMES = frozenset((
+    "brawl online.exe",
+    "brawlback client.exe",
+))
+
+
+def is_playback_path(full_path: str) -> bool:
+    """True when an executable belongs to Brawl Online's Spectator / Playback engine."""
+    if not full_path:
+        return False
+    norm = full_path.replace("/", "\\").lower()
+    return any(tok in norm for tok in _PLAYBACK_TOKENS)
+
+
+def is_matchmaking_process(name: str, full_path: str = "") -> bool:
+    """True only for real play/matchmaking engines (excludes Spectator/Playback)."""
+    if (name or "").lower() not in _GAME_ENGINE_NAMES:
+        return False
+    return not is_playback_path(full_path)
+
+
 def build_singbox_config(
     wg: WireGuardConfig,
     install_dir: str,
@@ -317,6 +358,7 @@ def build_singbox_config(
     """Build a sing-box v1.14 config that routes ONLY netplay game engines (+ optional launcher) via WireGuard."""
     dirs = (install_dir, netplay_dir, brawlback_dir) if include_launcher else (netplay_dir, brawlback_dir)
     regexes: list[str] = []
+    exclude_regexes: list[str] = []
     seen: set[str] = set()
     for d in dirs:
         d = (d or "").strip()
@@ -326,6 +368,7 @@ def build_singbox_config(
         if rx not in seen:
             seen.add(rx)
             regexes.append(rx)
+            exclude_regexes.append(_dir_to_playback_exclude_regex(d))
     if not regexes:
         raise ValueError("Aucun dossier Brawl Online / Brawlback configuré.")
 
@@ -373,9 +416,13 @@ def build_singbox_config(
             ],
             "rules": [
                 {
+                    "process_path_regex": exclude_regexes,
+                    "server": "dns-local",
+                },
+                {
                     "process_path_regex": regexes,
                     "server": "dns-us",
-                }
+                },
             ],
             "final": "dns-local",
             "strategy": "ipv4_only",
@@ -424,6 +471,10 @@ def build_singbox_config(
                 },
                 {
                     "ip_is_private": True,
+                    "outbound": "direct",
+                },
+                {
+                    "process_path_regex": exclude_regexes,
                     "outbound": "direct",
                 },
                 {
@@ -480,10 +531,28 @@ def save_settings(settings: dict) -> None:
         pass
 
 
-def _running_process_names() -> set[str]:
-    """Return lowercase process executable names instantly (<0.2 ms) using Win32 Toolhelp32."""
+def _query_process_image_path(k32, pid: int) -> str:
+    """Return full lowercase executable path for pid via QueryFullProcessImageNameW, or ''."""
+    import ctypes.wintypes as wt
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return ""
+    try:
+        buf_len = wt.DWORD(1024)
+        buf = ctypes.create_unicode_buffer(buf_len.value)
+        if k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_len)):
+            return buf.value.lower()
+        return ""
+    finally:
+        k32.CloseHandle(handle)
+
+
+def _running_process_entries(resolve_paths_for: frozenset[str] = frozenset()) -> list[tuple[str, str]]:
+    """Return (lower_name, lower_full_path) pairs instantly using Win32 Toolhelp32."""
     if sys.platform != "win32":
-        return set()
+        return []
     import ctypes.wintypes as wt
 
     TH32CS_SNAPPROCESS = 0x00000002
@@ -505,43 +574,44 @@ def _running_process_names() -> set[str]:
     k32 = ctypes.windll.kernel32
     snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if snap == ctypes.c_void_p(-1).value or snap == -1:
-        return set()
-    names: set[str] = set()
+        return []
+    entries: list[tuple[str, str]] = []
     try:
         pe = PROCESSENTRY32W()
         pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
         if k32.Process32FirstW(snap, ctypes.byref(pe)):
             while True:
-                names.add(pe.szExeFile.lower())
+                name = pe.szExeFile.lower()
+                full_path = _query_process_image_path(k32, pe.th32ProcessID) if name in resolve_paths_for else ""
+                entries.append((name, full_path))
                 if not k32.Process32NextW(snap, ctypes.byref(pe)):
                     break
     finally:
         k32.CloseHandle(snap)
-    return names
+    return entries
+
+
+def _running_process_names() -> set[str]:
+    """Return lowercase process executable names instantly (<0.2 ms) using Win32 Toolhelp32."""
+    return {name for name, _ in _running_process_entries()}
 
 
 def is_matchmaking_running() -> bool:
-    """True only while a Brawl Online or Brawlback game/matchmaking engine is running."""
-    names = _running_process_names()
-    return (
-        "wiicompiled.exe" in names
-        or "dolphin.exe" in names
-        or "brawlback-dolphin-nogui.exe" in names
-    )
+    """True only while a real Brawl Online or Brawlback game/matchmaking engine is running (not Spectator/Playback)."""
+    for name, full_path in _running_process_entries(resolve_paths_for=_GAME_ENGINE_NAMES):
+        if is_matchmaking_process(name, full_path):
+            return True
+    return False
 
 
 def is_game_client_running(mode: str = "matchmaking") -> bool:
     """Return True if the selected trigger mode (matchmaking or launcher) is active."""
     if mode == "matchmaking":
         return is_matchmaking_running()
-    names = _running_process_names()
-    return (
-        "brawl online.exe" in names
-        or "brawlback client.exe" in names
-        or "wiicompiled.exe" in names
-        or "dolphin.exe" in names
-        or "brawlback-dolphin-nogui.exe" in names
-    )
+    for name, full_path in _running_process_entries(resolve_paths_for=_GAME_ENGINE_NAMES):
+        if name in _LAUNCHER_NAMES or is_matchmaking_process(name, full_path):
+            return True
+    return False
 
 
 def is_brawl_online_running() -> bool:
@@ -549,6 +619,22 @@ def is_brawl_online_running() -> bool:
 
 
 AUTOSTART_TASK_NAME = "BrawlUSCompanion_AutoStart"
+
+
+def _decode_cmd_bytes(raw: bytes | None) -> str:
+    """Decode Windows console command output safely without UTF-8 reader-thread errors."""
+    if not raw:
+        return ""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    if b"\x00" in raw[:64]:
+        return raw.decode("utf-16-le", errors="replace")
+    for enc in ("oem", "utf-8", "cp1252"):
+        try:
+            return raw.decode(enc)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return raw.decode("latin-1", errors="replace")
 
 
 def is_autostart_enabled() -> bool:
@@ -559,7 +645,6 @@ def is_autostart_enabled() -> bool:
         res = subprocess.run(
             ["schtasks", "/Query", "/TN", AUTOSTART_TASK_NAME],
             capture_output=True,
-            text=True,
             timeout=4,
             creationflags=0x08000000,
         )
@@ -626,13 +711,14 @@ def set_autostart_enabled(enabled: bool) -> tuple[bool, str]:
             res = subprocess.run(
                 ["schtasks", "/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"],
                 capture_output=True,
-                text=True,
                 timeout=5,
                 creationflags=0x08000000,
             )
-            if res.returncode == 0 or "cannot find" in (res.stderr or "").lower() or "introuvable" in (res.stderr or "").lower():
+            err_s = _decode_cmd_bytes(res.stderr)
+            out_s = _decode_cmd_bytes(res.stdout)
+            if res.returncode == 0 or "cannot find" in err_s.lower() or "introuvable" in err_s.lower():
                 return True, ""
-            return False, (res.stderr or res.stdout or "Suppression impossible.").strip()
+            return False, (err_s or out_s or "Suppression impossible.").strip()
         except Exception as exc:
             return False, str(exc)
 
@@ -661,13 +747,14 @@ def set_autostart_enabled(enabled: bool) -> tuple[bool, str]:
                 "/F",
             ],
             capture_output=True,
-            text=True,
             timeout=6,
             creationflags=0x08000000,
         )
         if res.returncode == 0:
             return True, ""
-        return False, (res.stderr or res.stdout or "Création de la tâche impossible.").strip()
+        err_s = _decode_cmd_bytes(res.stderr)
+        out_s = _decode_cmd_bytes(res.stdout)
+        return False, (err_s or out_s or "Création de la tâche impossible.").strip()
     except Exception as exc:
         return False, str(exc)
 

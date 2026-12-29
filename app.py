@@ -337,8 +337,8 @@ class CompanionWindow(QWidget):
         root.addWidget(cfg)
 
         self.hint_lbl = QLabel(
-            "Seuls Brawl Online, Dolphin netplay et Brawlback passent par le tunnel.\n"
-            "OBS, Discord, navigateur et Steam restent sur ta fibre directe."
+            "Seuls le matchmaking/jeu et Brawlback passent par le tunnel US.\n"
+            "Spectateur, OBS, Discord, navigateur et Steam restent en direct."
         )
         self.hint_lbl.setObjectName("HintLbl")
         self.hint_lbl.setWordWrap(True)
