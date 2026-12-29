@@ -6,16 +6,20 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from dataclasses import dataclass
 
 
 APP_NAME = "Brawl Online US Companion"
+APP_VERSION = "v12"
+GITHUB_REPO = "ipunchips-lab/BO-US-Companion"
 CLASH_API_HOST = "127.0.0.1"
 CLASH_API_PORT = 19095
 
@@ -762,6 +766,168 @@ def set_autostart_enabled(enabled: bool) -> tuple[bool, str]:
         return False, (err_s or out_s or "Création de la tâche impossible.").strip()
     except Exception as exc:
         return False, str(exc)
+
+
+def parse_version_num(tag: str) -> int:
+    """Extract numeric version from tags like 'v12' or '12' (returns 0 if unparseable)."""
+    m = re.search(r"(\d+)", str(tag or ""))
+    return int(m.group(1)) if m else 0
+
+
+def check_latest_release(repo: str = GITHUB_REPO, timeout: float = 6.0) -> dict:
+    """Query GitHub Releases API for the latest portable BrawlUSCompanion zip."""
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": f"BrawlUSCompanion/{APP_VERSION}",
+            "Accept": "application/vnd.github+json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8", "replace"))
+    tag = str(data.get("tag_name") or "").strip()
+    assets = data.get("assets") or []
+    zip_url = ""
+    for a in assets:
+        name = str(a.get("name") or "").lower()
+        dl = str(a.get("browser_download_url") or "")
+        if name.endswith(".zip") and dl.startswith("https://github.com/"):
+            zip_url = dl
+            break
+    return {
+        "tag": tag,
+        "version": parse_version_num(tag),
+        "zip_url": zip_url,
+        "html_url": str(data.get("html_url") or f"https://github.com/{repo}/releases/latest"),
+        "notes": str(data.get("body") or "").strip(),
+        "is_newer": parse_version_num(tag) > parse_version_num(APP_VERSION) and bool(zip_url),
+    }
+
+
+def stage_update_zip(zip_path: Path, staging_root: Path) -> Path:
+    """Extract a release zip into staging_root safely and return the directory containing BrawlUSCompanion.exe."""
+    if staging_root.exists():
+        shutil.rmtree(staging_root, ignore_errors=True)
+    staging_root.mkdir(parents=True, exist_ok=True)
+    resolved_root = staging_root.resolve()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for member in zf.infolist():
+            target = (resolved_root / member.filename).resolve()
+            if resolved_root not in target.parents and target != resolved_root:
+                raise ValueError(f"Chemin zip non autorisé : {member.filename}")
+        zf.extractall(resolved_root)
+    for exe in sorted(resolved_root.rglob("BrawlUSCompanion.exe")):
+        return exe.parent
+    raise ValueError("Archive de mise à jour invalide (BrawlUSCompanion.exe introuvable).")
+
+
+def download_and_stage_update(zip_url: str, progress_cb=None) -> Path:
+    """Download a GitHub release zip and extract it to runtime/update_staging."""
+    if not zip_url.startswith(f"https://github.com/{GITHUB_REPO}/releases/download/"):
+        raise ValueError("URL de mise à jour non autorisée.")
+    rt = get_app_dir() / "runtime"
+    rt.mkdir(parents=True, exist_ok=True)
+    zip_path = rt / "update.zip"
+    req = urllib.request.Request(zip_url, headers={"User-Agent": f"BrawlUSCompanion/{APP_VERSION}"})
+    with urllib.request.urlopen(req, timeout=60.0) as resp:
+        total = int(resp.headers.get("Content-Length") or 0)
+        done = 0
+        tmp_zip = zip_path.with_suffix(".zip.part")
+        with open(tmp_zip, "wb") as out:
+            while True:
+                chunk = resp.read(262144)
+                if not chunk:
+                    break
+                out.write(chunk)
+                done += len(chunk)
+                if progress_cb and total > 0:
+                    progress_cb(int(done * 100 / total))
+        tmp_zip.replace(zip_path)
+    return stage_update_zip(zip_path, rt / "update_staging")
+
+
+def launch_self_updater(staging_dir: Path, app_dir: Path | None = None) -> None:
+    """Spawn a detached PowerShell updater that replaces exe/bin/README once this PID exits."""
+    if sys.platform != "win32":
+        raise RuntimeError("Mise à jour auto disponible uniquement sur Windows.")
+    target_dir = (app_dir or get_app_dir()).resolve()
+    rt = target_dir / "runtime"
+    rt.mkdir(parents=True, exist_ok=True)
+    ps_script = rt / "apply_update.ps1"
+    ps_code = r"""param(
+    [int]$OldPid,
+    [string]$SrcDir,
+    [string]$DstDir,
+    [string]$RtDir
+)
+$ErrorActionPreference = "Stop"
+for ($i = 0; $i -lt 50; $i++) {
+    if (-not (Get-Process -Id $OldPid -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 300
+}
+Start-Sleep -Milliseconds 400
+# Copy ONLY application binaries & README (never touches *.conf or companion_config.json)
+foreach ($f in @("BrawlUSCompanion.exe", "README.md")) {
+    $s = Join-Path $SrcDir $f
+    if (Test-Path -LiteralPath $s) {
+        $d = Join-Path $DstDir $f
+        for ($t = 0; $t -lt 10; $t++) {
+            try {
+                Copy-Item -LiteralPath $s -Destination $d -Force
+                break
+            } catch {
+                Start-Sleep -Milliseconds 400
+            }
+        }
+    }
+}
+$srcBin = Join-Path $SrcDir "bin"
+if (Test-Path -LiteralPath $srcBin) {
+    $dstBin = Join-Path $DstDir "bin"
+    New-Item -ItemType Directory -Force -Path $dstBin | Out-Null
+    Get-ChildItem -LiteralPath $srcBin -File | ForEach-Object {
+        $d = Join-Path $dstBin $_.Name
+        for ($t = 0; $t -lt 10; $t++) {
+            try {
+                Copy-Item -LiteralPath $_.FullName -Destination $d -Force
+                break
+            } catch {
+                Start-Sleep -Milliseconds 400
+            }
+        }
+    }
+}
+Remove-Item -LiteralPath (Join-Path $RtDir "update.zip") -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath (Join-Path $RtDir "update_staging") -Recurse -Force -ErrorAction SilentlyContinue
+$exe = Join-Path $DstDir "BrawlUSCompanion.exe"
+if (Test-Path -LiteralPath $exe) {
+    Start-Process -FilePath $exe -WorkingDirectory $DstDir
+}
+"""
+    ps_script.write_text(ps_code, encoding="utf-8")
+    subprocess.Popen(
+        [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+            str(ps_script),
+            "-OldPid",
+            str(os.getpid()),
+            "-SrcDir",
+            str(staging_dir.resolve()),
+            "-DstDir",
+            str(target_dir),
+            "-RtDir",
+            str(rt.resolve()),
+        ],
+        creationflags=0x08000000 | 0x00000008,  # CREATE_NO_WINDOW | DETACHED_PROCESS
+        close_fds=True,
+    )
 
 
 def ping_host_ms(host: str) -> int | None:

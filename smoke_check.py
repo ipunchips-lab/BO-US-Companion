@@ -9,9 +9,11 @@ import re
 import subprocess
 import symtable
 import tempfile
+import zipfile
 
 from core import (
     _decode_cmd_bytes,
+    APP_VERSION,
     build_singbox_config,
     detect_brawl_online_paths,
     detect_brawlback_dir,
@@ -19,7 +21,9 @@ from core import (
     is_autostart_enabled,
     is_matchmaking_process,
     is_matchmaking_running,
+    parse_version_num,
     parse_wireguard_conf,
+    stage_update_zip,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -66,7 +70,30 @@ def _check_playback_and_helpers() -> None:
     # Safe decoding of non-UTF-8 French Windows console bytes (e.g. CP850 0xff NBSP)
     assert isinstance(_decode_cmd_bytes(b"Erreur\xff: introuvable"), str)
     assert isinstance(is_autostart_enabled(), bool)
-    print(f"[OK] Playback/spectator helpers & schtasks decoding passed (live matchmaking={is_matchmaking_running()})")
+
+    # Updater helpers: version parsing + safe zip staging (incl. zip-slip rejection)
+    assert parse_version_num(APP_VERSION) >= 12
+    assert parse_version_num("v13") > parse_version_num("v12")
+    assert parse_version_num("invalid") == 0
+    with tempfile.TemporaryDirectory() as td:
+        zpath = Path(td) / "upd.zip"
+        with zipfile.ZipFile(zpath, "w") as zf:
+            zf.writestr("BrawlUSCompanion/BrawlUSCompanion.exe", b"exe")
+            zf.writestr("BrawlUSCompanion/bin/sing-box.exe", b"sb")
+            zf.writestr("BrawlUSCompanion/README.md", b"rd")
+        staged = stage_update_zip(zpath, Path(td) / "stage")
+        assert (staged / "BrawlUSCompanion.exe").is_file()
+        assert (staged / "bin" / "sing-box.exe").is_file()
+
+        bad_zip = Path(td) / "bad.zip"
+        with zipfile.ZipFile(bad_zip, "w") as zf:
+            zf.writestr("../escape.txt", b"nope")
+        try:
+            stage_update_zip(bad_zip, Path(td) / "stage_bad")
+            raise AssertionError("Expected zip-slip rejection")
+        except ValueError:
+            pass
+    print(f"[OK] Playback/spectator, schtasks decoding & updater helpers passed (live matchmaking={is_matchmaking_running()})")
 
 
 def _check_config_and_singbox() -> None:

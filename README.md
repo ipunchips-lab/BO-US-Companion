@@ -4,7 +4,8 @@ Compagnon Windows **portable (zéro installation)** pour router **uniquement Bra
 
 **Tout le reste du PC** (OBS, Discord, navigateur, Steam, téléchargements…) reste sur la fibre locale directe.
 
-> **Téléchargement direct (Windows 64 bits)** : [BrawlUSCompanion-v11.zip](https://github.com/ipunchips-lab/BO-US-Companion/releases/download/v11/BrawlUSCompanion-v11.zip) *(ou [page Releases](https://github.com/ipunchips-lab/BO-US-Companion/releases))*
+> **Téléchargement direct (Windows 64 bits)** : [BrawlUSCompanion-v12.zip](https://github.com/ipunchips-lab/BO-US-Companion/releases/download/v12/BrawlUSCompanion-v12.zip) *(ou [page Releases](https://github.com/ipunchips-lab/BO-US-Companion/releases))*
+> *(À partir de `v12`, un bouton **`MàJ`** intégré met à jour le compagnon sur place en conservant ton `.conf` et tes réglages.)*
 
 ---
 

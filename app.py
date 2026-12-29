@@ -29,14 +29,18 @@ from PySide6.QtWidgets import (
 
 from core import (
     APP_NAME,
+    APP_VERSION,
     TunnelController,
     check_disabled_ipv6_adapters,
+    check_latest_release,
     detect_brawl_online_paths,
     detect_brawlback_dir,
+    download_and_stage_update,
     enable_ipv6_binding,
     is_admin,
     is_autostart_enabled,
     is_game_client_running,
+    launch_self_updater,
     load_settings,
     ping_host_ms,
     relaunch_as_admin,
@@ -219,6 +223,8 @@ class CompanionWindow(QWidget):
         self._last_peers_at = 0.0
         self._last_peers: list[dict] = []
         self._poll_active = False
+        self._update_info: dict | None = None
+        self._updating = False
 
         self.icon_idle = _make_tray_icon("#889bb0")
         self.icon_wait = _make_tray_icon("#77baf2")
@@ -238,6 +244,8 @@ class CompanionWindow(QWidget):
         self._timer.timeout.connect(self._tick)
         self._timer.start()
         self._update_status_ui()
+        # Silent background update check (does not block UI or pop dialogs)
+        QTimer.singleShot(3500, lambda: self._check_updates(manual=False))
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -258,6 +266,9 @@ class CompanionWindow(QWidget):
         title = QLabel("US East Companion")
         title.setObjectName("TitleLbl")
         top.addWidget(title)
+        ver_lbl = QLabel(APP_VERSION)
+        ver_lbl.setStyleSheet("color: #6f8299; font-size: 10.5px; font-weight: 700; padding-top: 2px;")
+        top.addWidget(ver_lbl)
         top.addStretch(1)
         self.status_lbl = QLabel("○ ARRÊTÉ")
         self.status_lbl.setObjectName("StatusLbl")
@@ -318,10 +329,16 @@ class CompanionWindow(QWidget):
         self.brawlback_edit = self._make_path_row(cl, "Dossier Brawlback (Brawlback Client.exe + Dolphin)", self._pick_brawlback_dir)
 
         row_b = QHBoxLayout()
+        row_b.setSpacing(6)
         auto_det_btn = QPushButton("Auto-détecter dossiers")
         auto_det_btn.setObjectName("SmallBtn")
         auto_det_btn.clicked.connect(self._redetect_paths)
         row_b.addWidget(auto_det_btn)
+        self.update_btn = QPushButton("MàJ")
+        self.update_btn.setObjectName("SmallBtn")
+        self.update_btn.setToolTip(f"Vérifier les mises à jour GitHub (actuelle : {APP_VERSION})")
+        self.update_btn.clicked.connect(self._on_update_clicked)
+        row_b.addWidget(self.update_btn)
         row_b.addStretch(1)
         admin_txt = "Admin OK" if is_admin() else "⚠ Non admin"
         self.admin_lbl = QLabel(admin_txt)
@@ -452,6 +469,65 @@ class CompanionWindow(QWidget):
             f"Détecté : {'BO' if inst else 'BO -'} · {'Netplay' if netp else 'Netplay -'} · {'Brawlback' if bb else 'Brawlback -'}"
         )
 
+    def _check_updates(self, manual: bool = False) -> None:
+        if self._updating:
+            return
+        if manual:
+            self.update_btn.setEnabled(False)
+            self.update_btn.setText("…")
+
+        def _worker() -> None:
+            try:
+                info = check_latest_release()
+                self.stats_ready.emit({"event": "update_check", "ok": True, "manual": manual, "info": info})
+            except Exception as exc:
+                self.stats_ready.emit({"event": "update_check", "ok": False, "manual": manual, "err": str(exc)})
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_update_clicked(self) -> None:
+        if self._updating:
+            return
+        if not self._update_info or not self._update_info.get("is_newer"):
+            self._check_updates(manual=True)
+            return
+        info = self._update_info
+        tag = info["tag"]
+        notes = (info.get("notes") or "").strip()
+        if len(notes) > 350:
+            notes = notes[:350] + "…"
+        body = (
+            f"Mettre à jour vers {tag} maintenant ?\n\n"
+            f"{notes}\n\n"
+            "Ton fichier .conf et ta configuration seront conservés."
+        )
+        res = QMessageBox.question(self, f"Mise à jour {tag}", body)
+        if res != QMessageBox.StandardButton.Yes:
+            return
+        if not getattr(sys, "frozen", False):
+            QMessageBox.information(self, f"Mise à jour {tag}", f"Mode sources : télécharge {info['html_url']}")
+            return
+        self._updating = True
+        self._manual_override = False
+        self.ctrl.stop()
+        self.update_btn.setEnabled(False)
+        self.update_btn.setText("0 %")
+        self.hint_lbl.setText(f"Téléchargement de {tag}…")
+        self.hint_lbl.setStyleSheet("color: #f7d57e; font-size: 10.5px;")
+        zip_url = info["zip_url"]
+
+        def _worker() -> None:
+            try:
+                staging_dir = download_and_stage_update(
+                    zip_url,
+                    progress_cb=lambda pct: self.stats_ready.emit({"event": "update_prog", "pct": pct}),
+                )
+                self.stats_ready.emit({"event": "update_ready", "ok": True, "staging_dir": str(staging_dir)})
+            except Exception as exc:
+                self.stats_ready.emit({"event": "update_ready", "ok": False, "err": str(exc)})
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _on_auto_toggled(self, checked: bool) -> None:
         self._manual_override = None
         self._save_from_fields()
@@ -571,7 +647,7 @@ class CompanionWindow(QWidget):
             QMessageBox.warning(self, APP_NAME, str(exc))
 
     def _tick(self) -> None:
-        if self._busy or self._poll_active:
+        if self._busy or self._poll_active or self._updating:
             return
         self._poll_active = True
 
@@ -601,7 +677,58 @@ class CompanionWindow(QWidget):
         threading.Thread(target=_poll, daemon=True).start()
 
     def _apply_poll_stats(self, payload: dict) -> None:
-        if payload.get("event") == "start":
+        ev = payload.get("event")
+        if ev == "update_check":
+            self.update_btn.setEnabled(True)
+            if not payload.get("ok"):
+                self.update_btn.setText("MàJ")
+                if payload.get("manual"):
+                    self.hint_lbl.setText(f"Vérification MàJ impossible : {str(payload.get('err') or '')[:90]}")
+                    self.hint_lbl.setStyleSheet("color: #f7d57e; font-size: 10.5px;")
+                return
+            info = payload["info"]
+            self._update_info = info
+            if info.get("is_newer"):
+                tag = info["tag"]
+                self.update_btn.setText(f"▲ MàJ {tag}")
+                self.update_btn.setStyleSheet(
+                    "background-color: #1e311d; color: #ccf782; border: 1px solid #8bbd4d; "
+                    "border-radius: 8px; padding: 5px 9px; font-size: 11px; font-weight: 800;"
+                )
+                self.hint_lbl.setText(f"Nouvelle version {tag} disponible — clique « MàJ {tag} ».")
+                self.hint_lbl.setStyleSheet("color: #ccf782; font-size: 10.5px;")
+            else:
+                self.update_btn.setText("MàJ")
+                self.update_btn.setStyleSheet("")
+                if payload.get("manual"):
+                    self.hint_lbl.setText(f"Tu es déjà à jour ({APP_VERSION}).")
+                    self.hint_lbl.setStyleSheet("color: #5ce6a0; font-size: 10.5px;")
+            return
+
+        if ev == "update_prog":
+            self.update_btn.setText(f"{int(payload.get('pct') or 0)} %")
+            return
+
+        if ev == "update_ready":
+            if not payload.get("ok"):
+                self._updating = False
+                self.update_btn.setEnabled(True)
+                self.update_btn.setText("MàJ")
+                self.hint_lbl.setText(f"Échec MàJ : {str(payload.get('err') or '')[:100]}")
+                self.hint_lbl.setStyleSheet("color: #ff7a8a; font-size: 10.5px;")
+                return
+            try:
+                launch_self_updater(Path(payload["staging_dir"]))
+            except Exception as exc:
+                self._updating = False
+                self.update_btn.setEnabled(True)
+                self.hint_lbl.setText(f"Échec lancement MàJ : {str(exc)[:100]}")
+                self.hint_lbl.setStyleSheet("color: #ff7a8a; font-size: 10.5px;")
+                return
+            self._quit_app()
+            return
+
+        if ev == "start":
             self.toggle_btn.setEnabled(True)
             if not payload.get("ok"):
                 err = str(payload.get("err") or "Erreur inconnue")
