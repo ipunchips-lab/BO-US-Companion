@@ -448,6 +448,7 @@ def load_settings() -> dict:
         "brawlback_dir": brawlback_dir,
         "auto_tunnel": True,
         "auto_mode": "matchmaking",  # "matchmaking" | "launcher"
+        "open_with_bo": False,
     }
     if path.is_file():
         try:
@@ -545,6 +546,130 @@ def is_game_client_running(mode: str = "matchmaking") -> bool:
 
 def is_brawl_online_running() -> bool:
     return is_game_client_running("launcher")
+
+
+AUTOSTART_TASK_NAME = "BrawlUSCompanion_AutoStart"
+
+
+def is_autostart_enabled() -> bool:
+    """Return True if the Windows logon scheduled task for BrawlUSCompanion exists."""
+    if sys.platform != "win32":
+        return False
+    try:
+        res = subprocess.run(
+            ["schtasks", "/Query", "/TN", AUTOSTART_TASK_NAME],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            creationflags=0x08000000,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def check_disabled_ipv6_adapters() -> list[str]:
+    """Return names of connected Windows adapters that have IPv6 (ms_tcpip6) disabled."""
+    if sys.platform != "win32":
+        return []
+    try:
+        out = subprocess.check_output(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.Virtual -eq $false } | "
+                "ForEach-Object { $b = Get-NetAdapterBinding -Name $_.Name -ComponentID ms_tcpip6 -EA SilentlyContinue; "
+                "if ($b -and -not $b.Enabled) { $_.Name } }",
+            ],
+            text=True,
+            timeout=5,
+            creationflags=0x08000000,
+        )
+        return [line.strip() for line in out.splitlines() if line.strip()]
+    except Exception:
+        return []
+
+
+def enable_ipv6_binding(adapter_names: list[str]) -> tuple[bool, str]:
+    """Enable ms_tcpip6 on the given Windows adapters (requires Admin)."""
+    if sys.platform != "win32" or not adapter_names:
+        return True, ""
+    if not is_admin():
+        return False, "Droits Administrateur requis."
+    try:
+        for name in adapter_names:
+            safe = name.replace("'", "''")
+            subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    f"Enable-NetAdapterBinding -Name '{safe}' -ComponentID ms_tcpip6",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=6,
+                creationflags=0x08000000,
+            )
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)
+
+
+def set_autostart_enabled(enabled: bool) -> tuple[bool, str]:
+    """Create or remove an elevated Windows logon task (--minimized, zero UAC prompt)."""
+    if sys.platform != "win32":
+        return False, "Disponible uniquement sur Windows."
+    if not enabled:
+        try:
+            res = subprocess.run(
+                ["schtasks", "/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                creationflags=0x08000000,
+            )
+            if res.returncode == 0 or "cannot find" in (res.stderr or "").lower() or "introuvable" in (res.stderr or "").lower():
+                return True, ""
+            return False, (res.stderr or res.stdout or "Suppression impossible.").strip()
+        except Exception as exc:
+            return False, str(exc)
+
+    if not is_admin():
+        return False, "Droits Administrateur requis pour créer la tâche de démarrage auto."
+
+    if getattr(sys, "frozen", False):
+        tr = f'"{sys.executable}" --minimized'
+    else:
+        script = str(Path(__file__).resolve().with_name("app.py"))
+        tr = f'"{sys.executable}" "{script}" --minimized'
+
+    try:
+        res = subprocess.run(
+            [
+                "schtasks",
+                "/Create",
+                "/TN",
+                AUTOSTART_TASK_NAME,
+                "/TR",
+                tr,
+                "/SC",
+                "ONLOGON",
+                "/RL",
+                "HIGHEST",
+                "/F",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=6,
+            creationflags=0x08000000,
+        )
+        if res.returncode == 0:
+            return True, ""
+        return False, (res.stderr or res.stdout or "Création de la tâche impossible.").strip()
+    except Exception as exc:
+        return False, str(exc)
 
 
 def ping_host_ms(host: str) -> int | None:

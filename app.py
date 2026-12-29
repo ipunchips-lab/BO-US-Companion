@@ -30,14 +30,18 @@ from PySide6.QtWidgets import (
 from core import (
     APP_NAME,
     TunnelController,
+    check_disabled_ipv6_adapters,
     detect_brawl_online_paths,
     detect_brawlback_dir,
+    enable_ipv6_binding,
     is_admin,
+    is_autostart_enabled,
     is_game_client_running,
     load_settings,
     ping_host_ms,
     relaunch_as_admin,
     save_settings,
+    set_autostart_enabled,
 )
 
 STYLE = """
@@ -199,14 +203,16 @@ class CompanionWindow(QWidget):
         super().__init__()
         self.setObjectName("Root")
         self.setWindowTitle(APP_NAME)
-        self.setFixedSize(460, 656)
+        self.setFixedSize(460, 682)
 
         self.settings = load_settings()
         self.ctrl = TunnelController()
         self._quitting = False
         self._last_bo_running = False
+        self._last_launcher_running = False
         self._busy = False
         self._admin_prompted = False
+        self._ipv6_prompted = False
         self._manual_override: bool | None = None
         self._last_ping_at = 0.0
         self._last_ping_ms: int | None = None
@@ -323,6 +329,11 @@ class CompanionWindow(QWidget):
         self.admin_lbl.setStyleSheet(f"color: {'#5ce6a0' if is_admin() else '#f7d57e'}; font-weight: 700; font-size: 10.5px;")
         row_b.addWidget(self.admin_lbl)
         cl.addLayout(row_b)
+
+        self.open_bo_chk = QCheckBox("Ouvrir avec Brawl Online (veille discrète au démarrage Windows)")
+        self.open_bo_chk.setChecked(bool(self.settings.get("open_with_bo", False)) or is_autostart_enabled())
+        self.open_bo_chk.toggled.connect(self._on_open_with_bo_toggled)
+        cl.addWidget(self.open_bo_chk)
         root.addWidget(cfg)
 
         self.hint_lbl = QLabel(
@@ -400,6 +411,7 @@ class CompanionWindow(QWidget):
         self.settings["brawlback_dir"] = self.brawlback_edit.text().strip()
         self.settings["auto_tunnel"] = bool(self.auto_chk.isChecked())
         self.settings["auto_mode"] = str(self.mode_combo.currentData() or "matchmaking")
+        self.settings["open_with_bo"] = bool(self.open_bo_chk.isChecked())
         save_settings(self.settings)
 
     def _pick_conf(self) -> None:
@@ -445,6 +457,23 @@ class CompanionWindow(QWidget):
         self._save_from_fields()
         self._update_status_ui()
 
+    def _on_open_with_bo_toggled(self, checked: bool) -> None:
+        ok, err = set_autostart_enabled(bool(checked))
+        if not ok:
+            self.open_bo_chk.blockSignals(True)
+            self.open_bo_chk.setChecked(not checked)
+            self.open_bo_chk.blockSignals(False)
+            self.hint_lbl.setText(f"Démarrage auto : {err}")
+            self.hint_lbl.setStyleSheet("color: #f7d57e; font-size: 10.5px;")
+            return
+        self._save_from_fields()
+        if checked:
+            self.hint_lbl.setText("Activé : le compagnon s'ouvrira avec Brawl Online (0 popup UAC).")
+            self.hint_lbl.setStyleSheet("color: #5ce6a0; font-size: 10.5px;")
+        else:
+            self.hint_lbl.setText("Désactivé : tâche de démarrage automatique supprimée.")
+            self.hint_lbl.setStyleSheet("color: #6f8299; font-size: 10.5px;")
+
     def _on_mode_changed(self, idx: int) -> None:
         self._manual_override = None
         self._save_from_fields()
@@ -484,6 +513,22 @@ class CompanionWindow(QWidget):
             self.auto_chk.setChecked(False)
             self._timer.start()
             return
+        if not self._ipv6_prompted:
+            disabled_v6 = check_disabled_ipv6_adapters()
+            if disabled_v6:
+                self._ipv6_prompted = True
+                self._timer.stop()
+                names_s = ", ".join(disabled_v6)
+                res = QMessageBox.question(
+                    self,
+                    "IPv6 désactivé sur ta carte réseau",
+                    f"TCP/IPv6 est désactivé sur : {names_s}.\n"
+                    "Sans lui, sing-box (WireGuard) échoue avec « Can't reach the server » dans Dolphin.\n\n"
+                    "L'activer automatiquement maintenant ?",
+                )
+                if res == QMessageBox.StandardButton.Yes:
+                    enable_ipv6_binding(disabled_v6)
+                self._timer.start()
         self._busy = True
         self.hdr_card.setStyleSheet("QFrame#HeaderCard { background-color: #151812; border: 2px solid #b5973b; border-radius: 12px; }")
         self.status_lbl.setText("● CONNEXION…")
@@ -533,6 +578,7 @@ class CompanionWindow(QWidget):
         def _poll() -> None:
             mode = str(self.settings.get("auto_mode") or "matchmaking")
             bo_up = is_game_client_running(mode)
+            launcher_up = is_game_client_running("launcher")
             stats = self.ctrl.poll_stats() if self.ctrl.running else {}
             now = time.monotonic()
             ping_ms = self._last_ping_ms
@@ -543,7 +589,14 @@ class CompanionWindow(QWidget):
             if self.ctrl.running and (now - self._last_peers_at) >= 8.0:
                 self._last_peers_at = now
                 peers = self.ctrl.poll_peers()
-            self.stats_ready.emit({"event": "poll", "bo_up": bo_up, "stats": stats, "ping_ms": ping_ms, "peers": peers})
+            self.stats_ready.emit({
+                "event": "poll",
+                "bo_up": bo_up,
+                "launcher_up": launcher_up,
+                "stats": stats,
+                "ping_ms": ping_ms,
+                "peers": peers,
+            })
 
         threading.Thread(target=_poll, daemon=True).start()
 
@@ -571,8 +624,17 @@ class CompanionWindow(QWidget):
 
         self._poll_active = False
         bo_up = bool(payload.get("bo_up"))
+        launcher_up = bool(payload.get("launcher_up"))
         stats = payload.get("stats") or {}
         self._last_ping_ms = payload.get("ping_ms")
+
+        if launcher_up != self._last_launcher_running:
+            self._last_launcher_running = launcher_up
+            if self.open_bo_chk.isChecked():
+                if launcher_up:
+                    self._show_window()
+                elif not self._quitting and self.tray.isVisible():
+                    self.hide()
 
         if bo_up != self._last_bo_running:
             self._last_bo_running = bo_up
@@ -700,7 +762,8 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     win = CompanionWindow()
-    win.show()
+    if "--minimized" not in sys.argv:
+        win.show()
     return app.exec()
 
 
