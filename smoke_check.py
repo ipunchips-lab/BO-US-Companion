@@ -71,10 +71,12 @@ def _check_playback_and_helpers() -> None:
     assert isinstance(_decode_cmd_bytes(b"Erreur\xff: introuvable"), str)
     assert isinstance(is_autostart_enabled(), bool)
 
-    # Updater helpers: version parsing + safe zip staging (incl. zip-slip rejection)
-    assert parse_version_num(APP_VERSION) >= 12
-    assert parse_version_num("v13") > parse_version_num("v12")
+    # Updater helpers: version parsing + safe zip staging (incl. zip-slip rejection) + Popen flag guard
+    assert parse_version_num(APP_VERSION) >= 14
+    assert parse_version_num("v15") > parse_version_num("v14")
     assert parse_version_num("invalid") == 0
+    core_src = (ROOT / "core.py").read_text(encoding="utf-8")
+    assert "0x08000000 | 0x00000008" not in core_src, "Never combine CREATE_NO_WINDOW with DETACHED_PROCESS"
     with tempfile.TemporaryDirectory() as td:
         zpath = Path(td) / "upd.zip"
         with zipfile.ZipFile(zpath, "w") as zf:

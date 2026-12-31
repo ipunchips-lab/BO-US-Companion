@@ -18,7 +18,7 @@ from dataclasses import dataclass
 
 
 APP_NAME = "Brawl Online US Companion"
-APP_VERSION = "v13"
+APP_VERSION = "v14"
 GITHUB_REPO = "ipunchips-lab/BO-US-Companion"
 CLASH_API_HOST = "127.0.0.1"
 CLASH_API_PORT = 19095
@@ -853,7 +853,117 @@ def download_and_stage_update(zip_url: str, progress_cb=None) -> Path:
     return stage_update_zip(zip_path, rt / "update_staging")
 
 
-def launch_self_updater(staging_dir: Path, app_dir: Path | None = None) -> None:
+def _build_updater_ps1() -> str:
+    """PowerShell script that safely replaces exe/bin/README once PyInstaller bootloader exits."""
+    return r"""param(
+    [int]$OldPid,
+    [string]$SrcDir,
+    [string]$DstDir,
+    [string]$RtDir,
+    [int]$NoRelaunch = 0
+)
+$ErrorActionPreference = "Stop"
+$LogFile = Join-Path $RtDir "update.log"
+function Log([string]$Msg) {
+    $ts = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+    Add-Content -LiteralPath $LogFile -Value "[$ts] $Msg" -Encoding UTF8 -ErrorAction SilentlyContinue
+}
+function Replace-FileSafe([string]$Src, [string]$Dst) {
+    $srcLen = (Get-Item -LiteralPath $Src).Length
+    $tmpNew = "$Dst.new"
+    $tmpBak = "$Dst.bak"
+    for ($t = 0; $t -lt 30; $t++) {
+        try {
+            if (Test-Path -LiteralPath $tmpNew) { Remove-Item -LiteralPath $tmpNew -Force -ErrorAction SilentlyContinue }
+            Copy-Item -LiteralPath $Src -Destination $tmpNew -Force
+            if ((Get-Item -LiteralPath $tmpNew).Length -ne $srcLen) {
+                throw "Size mismatch after copy for $Dst"
+            }
+            if (Test-Path -LiteralPath $Dst) {
+                if (Test-Path -LiteralPath $tmpBak) { Remove-Item -LiteralPath $tmpBak -Force -ErrorAction SilentlyContinue }
+                Rename-Item -LiteralPath $Dst -NewName ([System.IO.Path]::GetFileName($tmpBak)) -Force
+            }
+            Move-Item -LiteralPath $tmpNew -Destination $Dst -Force
+            if (Test-Path -LiteralPath $tmpBak) { Remove-Item -LiteralPath $tmpBak -Force -ErrorAction SilentlyContinue }
+            Log "Replaced $Dst ($srcLen bytes)"
+            return
+        } catch {
+            if ((-not (Test-Path -LiteralPath $Dst)) -and (Test-Path -LiteralPath $tmpBak)) {
+                Rename-Item -LiteralPath $tmpBak -NewName ([System.IO.Path]::GetFileName($Dst)) -Force -ErrorAction SilentlyContinue
+            }
+            if ($t -eq 29) { throw }
+            Start-Sleep -Milliseconds 400
+        }
+    }
+}
+try {
+    Log "Updater started (OldPid=$OldPid Src=$SrcDir Dst=$DstDir)"
+    $exe = Join-Path $DstDir "BrawlUSCompanion.exe"
+    $exeLower = $exe.ToLowerInvariant()
+    $dstLower = $DstDir.ToLowerInvariant()
+    # Wait for BOTH Python child ($OldPid) AND PyInstaller --onefile parent bootloader
+    for ($i = 0; $i -lt 60; $i++) {
+        $alive = $false
+        if ($OldPid -gt 0 -and (Get-Process -Id $OldPid -ErrorAction SilentlyContinue)) {
+            $alive = $true
+        }
+        if (-not $alive) {
+            $sameExe = Get-CimInstance Win32_Process -Filter "Name='BrawlUSCompanion.exe'" -ErrorAction SilentlyContinue |
+                Where-Object { $_.ExecutablePath -and $_.ExecutablePath.ToLowerInvariant() -eq $exeLower }
+            if ($sameExe) { $alive = $true }
+        }
+        if (-not $alive) { break }
+        Start-Sleep -Milliseconds 300
+    }
+    # Stop any lingering sing-box.exe belonging to this exact folder
+    Get-CimInstance Win32_Process -Filter "Name='sing-box.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.ExecutablePath -and $_.ExecutablePath.ToLowerInvariant().StartsWith($dstLower) } |
+        ForEach-Object {
+            Log "Stopping lingering sing-box PID=$($_.ProcessId)"
+            Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+        }
+    # Wait until target exe is truly unlocked
+    if (Test-Path -LiteralPath $exe) {
+        for ($w = 0; $w -lt 40; $w++) {
+            try {
+                $fs = [System.IO.File]::Open($exe, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+                $fs.Close()
+                break
+            } catch {
+                Start-Sleep -Milliseconds 250
+            }
+        }
+    }
+    # Replace ONLY application binaries & README (never touches *.conf or companion_config.json)
+    foreach ($f in @("BrawlUSCompanion.exe", "README.md")) {
+        $s = Join-Path $SrcDir $f
+        if (Test-Path -LiteralPath $s) {
+            Replace-FileSafe $s (Join-Path $DstDir $f)
+        }
+    }
+    $srcBin = Join-Path $SrcDir "bin"
+    if (Test-Path -LiteralPath $srcBin) {
+        $dstBin = Join-Path $DstDir "bin"
+        New-Item -ItemType Directory -Force -Path $dstBin | Out-Null
+        Get-ChildItem -LiteralPath $srcBin -File | ForEach-Object {
+            Replace-FileSafe $_.FullName (Join-Path $dstBin $_.Name)
+        }
+    }
+    Remove-Item -LiteralPath (Join-Path $RtDir "update.zip") -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $RtDir "update_staging") -Recurse -Force -ErrorAction SilentlyContinue
+    Log "Update complete!"
+    if ($NoRelaunch -eq 0 -and (Test-Path -LiteralPath $exe)) {
+        Start-Process -FilePath $exe -WorkingDirectory $DstDir
+    }
+} catch {
+    Log "ERROR: $($_.Exception.Message)"
+    Add-Type -AssemblyName PresentationFramework -ErrorAction SilentlyContinue
+    [System.Windows.MessageBox]::Show("Echec de la mise a jour :`n$($_.Exception.Message)`n`nJournal : $LogFile", "Brawl Online US Companion") | Out-Null
+}
+"""
+
+
+def launch_self_updater(staging_dir: Path, app_dir: Path | None = None, *, no_relaunch: bool = False) -> None:
     """Spawn a detached PowerShell updater that replaces exe/bin/README once this PID exits."""
     if sys.platform != "win32":
         raise RuntimeError("Mise à jour auto disponible uniquement sur Windows.")
@@ -861,77 +971,35 @@ def launch_self_updater(staging_dir: Path, app_dir: Path | None = None) -> None:
     rt = target_dir / "runtime"
     rt.mkdir(parents=True, exist_ok=True)
     ps_script = rt / "apply_update.ps1"
-    ps_code = r"""param(
-    [int]$OldPid,
-    [string]$SrcDir,
-    [string]$DstDir,
-    [string]$RtDir
-)
-$ErrorActionPreference = "Stop"
-for ($i = 0; $i -lt 50; $i++) {
-    if (-not (Get-Process -Id $OldPid -ErrorAction SilentlyContinue)) { break }
-    Start-Sleep -Milliseconds 300
-}
-Start-Sleep -Milliseconds 400
-# Copy ONLY application binaries & README (never touches *.conf or companion_config.json)
-foreach ($f in @("BrawlUSCompanion.exe", "README.md")) {
-    $s = Join-Path $SrcDir $f
-    if (Test-Path -LiteralPath $s) {
-        $d = Join-Path $DstDir $f
-        for ($t = 0; $t -lt 10; $t++) {
-            try {
-                Copy-Item -LiteralPath $s -Destination $d -Force
-                break
-            } catch {
-                Start-Sleep -Milliseconds 400
-            }
-        }
-    }
-}
-$srcBin = Join-Path $SrcDir "bin"
-if (Test-Path -LiteralPath $srcBin) {
-    $dstBin = Join-Path $DstDir "bin"
-    New-Item -ItemType Directory -Force -Path $dstBin | Out-Null
-    Get-ChildItem -LiteralPath $srcBin -File | ForEach-Object {
-        $d = Join-Path $dstBin $_.Name
-        for ($t = 0; $t -lt 10; $t++) {
-            try {
-                Copy-Item -LiteralPath $_.FullName -Destination $d -Force
-                break
-            } catch {
-                Start-Sleep -Milliseconds 400
-            }
-        }
-    }
-}
-Remove-Item -LiteralPath (Join-Path $RtDir "update.zip") -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath (Join-Path $RtDir "update_staging") -Recurse -Force -ErrorAction SilentlyContinue
-$exe = Join-Path $DstDir "BrawlUSCompanion.exe"
-if (Test-Path -LiteralPath $exe) {
-    Start-Process -FilePath $exe -WorkingDirectory $DstDir
-}
-"""
-    ps_script.write_text(ps_code, encoding="utf-8")
+    ps_script.write_text(_build_updater_ps1(), encoding="utf-8")
+    # IMPORTANT: never combine CREATE_NO_WINDOW (0x08000000) with DETACHED_PROCESS (0x00000008);
+    # on Windows they conflict and silently stop powershell.exe from executing the script!
+    args = [
+        "powershell",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        str(ps_script),
+        "-OldPid",
+        str(os.getpid()),
+        "-SrcDir",
+        str(staging_dir.resolve()),
+        "-DstDir",
+        str(target_dir),
+        "-RtDir",
+        str(rt.resolve()),
+    ]
+    if no_relaunch:
+        args.extend(["-NoRelaunch", "1"])
     subprocess.Popen(
-        [
-            "powershell",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-File",
-            str(ps_script),
-            "-OldPid",
-            str(os.getpid()),
-            "-SrcDir",
-            str(staging_dir.resolve()),
-            "-DstDir",
-            str(target_dir),
-            "-RtDir",
-            str(rt.resolve()),
-        ],
-        creationflags=0x08000000 | 0x00000008,  # CREATE_NO_WINDOW | DETACHED_PROCESS
+        args,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=0x08000000 | 0x00000200,  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
         close_fds=True,
     )
 
