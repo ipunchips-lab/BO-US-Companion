@@ -139,22 +139,26 @@ PersistentKeepalive = 25
             include_launcher=False,
         )
 
-        # Verify bypass rule precedes wg-us / dns-us and MTU >= 1420 (Ranked ENet UDP 1392B payloads)
+        # Verify bypass rule precedes wg-us / dns-us, MTU >= 1420, direct UDP DNS (no OS loop), gvisor stack, and TUN loop guard
         for label, c, expected_n in (("launcher", cfg, 3), ("matchmaking", cfg_mm, 2)):
             assert c["inbounds"][0]["mtu"] == 1420, f"{label}: tun-in mtu must be 1420, got {c['inbounds'][0]['mtu']}"
+            assert c["inbounds"][0]["stack"] == "gvisor", f"{label}: tun-in stack must be gvisor"
             assert c["endpoints"][0]["mtu"] == 1420, f"{label}: wg-us mtu must be 1420, got {c['endpoints'][0]['mtu']}"
+            assert c["dns"]["servers"][0]["type"] == "udp" and c["dns"]["servers"][0]["server"] == "1.1.1.1"
             dns_rules = c["dns"]["rules"]
             assert dns_rules[0]["server"] == "dns-local", f"{label}: dns bypass must precede dns-us"
             assert dns_rules[1]["server"] == "dns-us"
             assert len(dns_rules[1]["process_path_regex"]) == expected_n
 
             route_rules = c["route"]["rules"]
-            assert route_rules[3]["outbound"] == "direct", f"{label}: route bypass must precede wg-us"
-            assert route_rules[4]["outbound"] == "wg-us"
-            assert len(route_rules[4]["process_path_regex"]) == expected_n
+            assert route_rules[0].get("action") == "hijack-dns"
+            assert route_rules[1].get("ip_cidr") == ["172.19.0.0/30"] and route_rules[1].get("action") == "reject"
+            assert route_rules[4]["outbound"] == "direct", f"{label}: route bypass must precede wg-us"
+            assert route_rules[5]["outbound"] == "wg-us"
+            assert len(route_rules[5]["process_path_regex"]) == expected_n
 
-            excl_res = [re.compile(rx) for rx in route_rules[3]["process_path_regex"]]
-            incl_res = [re.compile(rx) for rx in route_rules[4]["process_path_regex"]]
+            excl_res = [re.compile(rx) for rx in route_rules[4]["process_path_regex"]]
+            incl_res = [re.compile(rx) for rx in route_rules[5]["process_path_regex"]]
             assert any(r.search(spec_exe) for r in excl_res), f"{label}: spectator exe not matched by bypass regex"
             assert not any(r.search(play_exe) for r in excl_res), f"{label}: play exe wrongly matched by bypass regex"
             assert any(r.search(play_exe) for r in incl_res), f"{label}: play exe not matched by wg-us regex"

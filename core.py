@@ -18,7 +18,7 @@ from dataclasses import dataclass
 
 
 APP_NAME = "Brawl Online US Companion"
-APP_VERSION = "v12"
+APP_VERSION = "v13"
 GITHUB_REPO = "ipunchips-lab/BO-US-Companion"
 CLASH_API_HOST = "127.0.0.1"
 CLASH_API_PORT = 19095
@@ -414,7 +414,8 @@ def build_singbox_config(
             "servers": [
                 {
                     "tag": "dns-local",
-                    "type": "local",
+                    "type": "udp",
+                    "server": "1.1.1.1",
                 },
                 {
                     "tag": "dns-us",
@@ -446,7 +447,7 @@ def build_singbox_config(
                 "auto_route": True,
                 "strict_route": False,
                 "route_exclude_address": [f"{wg.endpoint_host}/32"] if ":" not in wg.endpoint_host else [],
-                "stack": "mixed",
+                "stack": "gvisor",
             }
         ],
         "endpoints": [
@@ -473,6 +474,11 @@ def build_singbox_config(
                 {
                     "port": 53,
                     "action": "hijack-dns",
+                },
+                {
+                    "ip_cidr": ["172.19.0.0/30"],
+                    "action": "reject",
+                    "method": "drop",
                 },
                 {
                     "ip_cidr": ["10.8.0.1/32"],

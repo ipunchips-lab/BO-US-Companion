@@ -4,8 +4,8 @@ Compagnon Windows **portable (zéro installation)** pour router **uniquement Bra
 
 **Tout le reste du PC** (OBS, Discord, navigateur, Steam, téléchargements…) reste sur la fibre locale directe.
 
-> **Téléchargement direct (Windows 64 bits)** : [BrawlUSCompanion-v12.zip](https://github.com/ipunchips-lab/BO-US-Companion/releases/download/v12/BrawlUSCompanion-v12.zip) *(ou [page Releases](https://github.com/ipunchips-lab/BO-US-Companion/releases))*
-> *(À partir de `v12`, un bouton **`MàJ`** intégré met à jour le compagnon sur place en conservant ton `.conf` et tes réglages.)*
+> **Téléchargement direct (Windows 64 bits)** : [BrawlUSCompanion-v13.zip](https://github.com/ipunchips-lab/BO-US-Companion/releases/download/v13/BrawlUSCompanion-v13.zip) *(ou [page Releases](https://github.com/ipunchips-lab/BO-US-Companion/releases))*
+> *(À partir de `v12`, le bouton **`MàJ`** intégré met à jour le compagnon sur place en conservant ton `.conf` et tes réglages.)*
 
 ---
 
@@ -38,6 +38,7 @@ Aucune installation de WireSock ni du client WireGuard officiel n'est nécessair
 ### Dépannage rapide
 | Symptôme | Solution |
 |---|---|
+| Google / navigateur / client BO lents sous **Windows 10** quand le tunnel est actif | Mets à jour en **`v13+`** (corrige la boucle DNS `type: local`, passe la stack TUN en `gvisor` sans erreurs TCP `WSAEINVAL`, et bloque les boucles `172.19.0.0/30`). Si besoin, désactive aussi Teredo en PowerShell Admin : `netsh interface teredo set state disabled` puis `ipconfig /flushdns`. |
 | `Lost connection to the mm server` en **Ranked** (alors qu'Unranked marche) | Les paquets ENet Ranked font `1392` octets UDP (`1420` octets IPv4) : assure-toi que le compagnon est en **`v11+`** (force `MTU = 1420` automatiquement) et que `wg0` côté VPS est aussi en **`MTU = 1420`** (`ip link set dev wg0 mtu 1420`). |
 | `Can't reach the server` dans Dolphin | Réactive la couche TCP/IPv6 sur ta carte réseau (PowerShell **Admin**) : `Enable-NetAdapterBinding -Name "Ethernet" -ComponentID ms_tcpip6` *(remplace `"Ethernet"` par `"Wi-Fi"` si besoin)*, puis relance le compagnon. |
 | Chat absent dans Brawl Online | Ferme complètement Brawl Online puis relance-le pendant que le compagnon est sur **`● US EAST ACTIF`**. |
